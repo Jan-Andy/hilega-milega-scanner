@@ -1,35 +1,141 @@
 import io
+from dataclasses import dataclass
+
 import requests
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from datetime import datetime
 
 # --- SETTINGS ---
 SCAN_UNIVERSE = "NIFTY500"  # "NIFTY500" (~20 sec) or "ALL_NSE" (~2 min)
 MIN_PRICE = 50              # Skip stocks below ₹50
 MIN_VOLUME = 500_000        # Minimum daily volume
+MIN_SESSIONS = 150          # Minimum daily trading sessions
 # ----------------
 
+NIFTY500_CSV = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+NSE_EQUITY_CSV = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+NSE_HISTORY_CSV = "https://www.nseindia.com/api/historicalOR/generateSecurityWiseHistoricalData"
+DAILY_WEEKLY = "Daily + Weekly"
+DAILY_CROSSOVER = "Daily Crossover"
+WEEKLY_TREND = "Weekly Trend"
+HM_RSI_RECLAIM = "Hilega Milega RSI Reclaim"
+OVERSOLD_RECLAIM = "Oversold Reclaim"
+RECLAIM_STRATEGIES = (HM_RSI_RECLAIM, OVERSOLD_RECLAIM)
+BREAKOUT = "Breakout"
+BREAKOUT_SESSIONS = 20
+SMA_CROSSOVER = "50/200-Day Crossover"
+SMA_FAST_SESSIONS = 50
+SMA_SLOW_SESSIONS = 200
+
+PRICE_COLUMNS = {
+    "Open Price": "Open",
+    "High Price": "High",
+    "Low Price": "Low",
+    "Close Price": "Close",
+    "Total Traded Quantity": "Volume",
+}
+RESULT_COLUMNS = [
+    "Symbol", "Close_INR", "Daily_RSI", "Daily_EMA3", "Daily_WMA21", "Weekly_RSI",
+]
+RECLAIM_COLUMNS = ["Symbol", "Session", *RESULT_COLUMNS[1:], "Weekly_Confirmation"]
+BREAKOUT_COLUMNS = ["Symbol", "Close_INR", "Breakout_Level", "Relative_Volume"]
+SMA_CROSSOVER_COLUMNS = ["Symbol", "Signal", "Close_INR", "SMA_50", "SMA_200"]
+
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+
+
+def read_listings_csv(url):
+    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
+    response.raise_for_status()
+    listings = pd.read_csv(io.BytesIO(response.content), dtype=str)
+    listings.columns = listings.columns.str.strip()
+    return listings
+
+
+def get_symbol_directory():
+    directory = {}
+    for url, symbol_column, name_column in (
+        (NSE_EQUITY_CSV, "SYMBOL", "NAME OF COMPANY"),
+        (NIFTY500_CSV, "Symbol", "Company Name"),
+    ):
+        try:
+            listings = read_listings_csv(url)[[symbol_column, name_column]].dropna()
+        except (requests.RequestException, ValueError, KeyError):
+            continue
+        for symbol, name in listings.itertuples(index=False, name=None):
+            symbol, name = symbol.strip().upper(), name.strip()
+            if symbol and name:
+                directory.setdefault(symbol, name)
+    return directory
+
+
 def get_symbols(universe):
-    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
-    try:
-        if universe == "ALL_NSE":
-            url = "https://nseindia.com"
-            df = pd.read_csv(io.StringIO(requests.get(url, headers=headers, timeout=15).text))
-            df.columns = df.columns.str.strip()
-            return [f"{s}.NS" for s in df[df["SERIES"] == "EQ"]["SYMBOL"].dropna()]
-        else:
-            url = "https://nseindia.com"
-            df = pd.read_csv(io.StringIO(requests.get(url, headers=headers, timeout=15).text))
-            df.columns = df.columns.str.strip()
-            return [f"{s}.NS" for s in df["Symbol"].dropna()]
-    except Exception as e:
-        print(f"NSE CSV blocked ({e}). Using backup Nifty 50 list...")
-        backup = ["RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "BHARTIARTL",
-                  "ITC", "LT", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "SUNPHARMA", "TITAN",
-                  "MARUTI", "ULTRACEMCO", "TATAMOTORS", "NTPC", "M&M", "POWERGRID"]
-        return [f"{s}.NS" for s in backup]
+    if universe == "NIFTY500":
+        url = NIFTY500_CSV
+        symbol_column = "Symbol"
+        series_column = "Series"
+    elif universe == "ALL_NSE":
+        url = NSE_EQUITY_CSV
+        symbol_column = "SYMBOL"
+        series_column = "SERIES"
+    else:
+        raise ValueError(f"Unknown scan universe: {universe}")
+
+    df = read_listings_csv(url)
+    listings = df[[symbol_column, series_column]].apply(lambda column: column.str.strip())
+    listings = listings.dropna()
+    listings = listings[(listings[symbol_column] != "") & (listings[series_column] != "")]
+    if universe == "ALL_NSE":
+        listings = listings[listings[series_column] == "EQ"]
+
+    listings = listings.drop_duplicates(subset=symbol_column)
+    symbols = {f"{symbol}.NS": series for symbol, series in listings.itertuples(index=False, name=None)}
+    minimum = 500 if universe == "NIFTY500" else 1
+    if len(symbols) < minimum:
+        raise ValueError(f"Expected at least {minimum} unique symbols, received {len(symbols)}")
+    return symbols
+
+
+def get_nse_history(ticker, series, *, years=1):
+    symbol = ticker.removesuffix(".NS")
+    end = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
+    windows = []
+    # The exchange serves long histories as separate calendar-year requests.
+    for year in range(years - 1, -1, -1):
+        start = end - pd.DateOffset(years=year + 1)
+        window_end = end if year == 0 else end - pd.DateOffset(years=year, days=1)
+        windows.append(_nse_history_window(symbol, series, start, window_end))
+    return pd.concat(windows).sort_index()
+
+
+def _nse_history_window(symbol, series, start, end):
+    params = {
+        "symbol": symbol,
+        "series": series,
+        "from": start.strftime("%d-%m-%Y"),
+        "to": end.strftime("%d-%m-%Y"),
+        "type": "priceVolumeDeliverable",
+        "csv": "true",
+    }
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://www.nseindia.com/report-detail/eq_security",
+    }
+    response = requests.get(NSE_HISTORY_CSV, params=params, headers=headers, timeout=15)
+    response.raise_for_status()
+    history = pd.read_csv(io.BytesIO(response.content), encoding="utf-8-sig", thousands=",")
+    history.columns = history.columns.str.strip()
+    if history.empty and {"Symbol", "Series", "Date", *PRICE_COLUMNS}.issubset(history.columns):
+        return pd.DataFrame(columns=list(PRICE_COLUMNS.values()), index=pd.DatetimeIndex([], name="Date"), dtype=float)
+    rows = (history["Symbol"].str.strip() == symbol) & (history["Series"].str.strip() == series)
+    history = history.loc[rows, ["Date", *PRICE_COLUMNS]].rename(columns=PRICE_COLUMNS)
+    history["Date"] = pd.to_datetime(history["Date"], format="%d-%b-%Y", errors="coerce")
+    for column in PRICE_COLUMNS.values():
+        history[column] = pd.to_numeric(history[column], errors="coerce")
+    history = history.dropna(subset=["Date", "Close", "Volume"]).drop_duplicates(subset="Date")
+    return history.set_index("Date").sort_index()
+
 
 def wilder_rsi(series, period=9):
     delta = series.diff()
@@ -50,52 +156,204 @@ def compute_hm(close_series):
     wma21 = weighted_ma(rsi9, 21)
     return rsi9, ema3, wma21
 
-symbols = get_symbols(SCAN_UNIVERSE)
-print(f"Scanning {len(symbols)} NSE stocks ({SCAN_UNIVERSE})...")
+@dataclass
+class MarketHistory:
+    prices: dict[str, pd.DataFrame]
+    nse_fallbacks: set[str]
+    missing: dict[str, str]
 
-buy_candidates = []
-for i in range(0, len(symbols), 150):
-    batch = symbols[i : i + 150]
-    data = yf.download(batch, period="1y", interval="1d", group_by="ticker", progress=False, threads=True)
 
-    for sym in batch:
-        try:
-            df = data[sym].dropna() if len(batch) > 1 else data.dropna()
-            if len(df) < 160 or df["Close"].iloc[-1] < MIN_PRICE or df["Volume"].iloc[-1] < MIN_VOLUME:
+def download_history(series_by_symbol, *, years=1):
+    period = {"period": "1y"}
+    if years != 1:
+        start = pd.Timestamp.now(tz="Asia/Kolkata").normalize() - pd.DateOffset(years=years)
+        period = {"start": start.date().isoformat()}
+    symbols = list(series_by_symbol)
+    market = MarketHistory(prices={}, nse_fallbacks=set(), missing={})
+    for i in range(0, len(symbols), 150):
+        batch = symbols[i : i + 150]
+        data = yf.download(
+            batch, interval="1d", group_by="ticker", progress=False, threads=True, **period,
+        )
+        for symbol in batch:
+            history = data.get(symbol) if isinstance(data.columns, pd.MultiIndex) else data
+            if history is not None and {"Close", "Volume"}.issubset(history.columns):
+                history = history.dropna(subset=["Close", "Volume"])
+                if not history.empty:
+                    market.prices[symbol] = history
+                    continue
+
+            try:
+                history = get_nse_history(symbol, series_by_symbol[symbol], years=years)
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                market.missing[symbol] = str(exc)
                 continue
 
-            d_rsi, d_ema3, d_wma21 = compute_hm(df["Close"])
-            d_sma5 = df["Close"].rolling(5).mean()
-
-            daily_cross_up = (d_ema3.iloc[-2] <= d_wma21.iloc[-2]) and (d_ema3.iloc[-1] > d_wma21.iloc[-1])
-            daily_bullish = daily_cross_up and (d_rsi.iloc[-1] > 50) and (df["Close"].iloc[-1] > d_sma5.iloc[-1])
-
-            if not daily_bullish:
+            if history.empty:
+                market.missing[symbol] = "No trading sessions returned."
                 continue
+            market.prices[symbol] = history
+            market.nse_fallbacks.add(symbol)
+    return market
 
-            weekly_close = df["Close"].resample("W-FRI").last().dropna()
-            if len(weekly_close) < 30:
-                continue
 
-            w_rsi, w_ema3, w_wma21 = compute_hm(weekly_close)
-            weekly_bullish = (w_rsi.iloc[-1] > 50) and (w_ema3.iloc[-1] > w_wma21.iloc[-1])
+def breakout_reference(history):
+    # Exclude the signal session from both reference values.
+    if "High" not in history or len(history) <= BREAKOUT_SESSIONS:
+        return None
+    previous = history.iloc[-(BREAKOUT_SESSIONS + 1) : -1][["High", "Volume"]]
+    if previous.isna().any().any():
+        return None
+    return previous["High"].max(), previous["Volume"].mean()
 
-            if weekly_bullish:
-                buy_candidates.append({
-                    "Symbol": sym.replace(".NS", ""),
-                    "Close_INR": round(float(df["Close"].iloc[-1]), 2),
-                    "Daily_RSI": round(float(d_rsi.iloc[-1]), 2),
-                    "Daily_EMA3": round(float(d_ema3.iloc[-1]), 2),
-                    "Daily_WMA21": round(float(d_wma21.iloc[-1]), 2),
-                    "Weekly_RSI": round(float(w_rsi.iloc[-1]), 2),
-                })
-        except Exception:
+
+def compute_price_smas(close):
+    return close.rolling(SMA_FAST_SESSIONS).mean(), close.rolling(SMA_SLOW_SESSIONS).mean()
+
+
+def hm_rsi_reclaims(rsi, ema, wma):
+    previous_rsi, previous_ema, previous_wma = rsi.shift(), ema.shift(), wma.shift()
+    was_below_either = (previous_rsi <= previous_ema) | (previous_rsi <= previous_wma)
+    return (
+        previous_ema.notna() & previous_wma.notna() & was_below_either
+        & (rsi > 50) & (rsi > ema) & (rsi > wma)
+    )
+
+
+def reclaim_signals(strategy, rsi, ema, wma):
+    if strategy == HM_RSI_RECLAIM:
+        return hm_rsi_reclaims(rsi, ema, wma)
+    if strategy == OVERSOLD_RECLAIM:
+        return (rsi.shift() <= 30) & (rsi > 30) & (rsi < 50) & (rsi > ema) & (rsi > wma)
+    raise ValueError(f"Unknown reclaim strategy: {strategy}")
+
+
+def scan_strategy(prices, strategy=DAILY_WEEKLY, *, completed_through=None):
+    if strategy not in (DAILY_WEEKLY, DAILY_CROSSOVER, WEEKLY_TREND, BREAKOUT, SMA_CROSSOVER, *RECLAIM_STRATEGIES):
+        raise ValueError(f"Unknown strategy: {strategy}")
+
+    results = []
+    for symbol, history in prices.items():
+        close = history["Close"]
+        if len(history) < MIN_SESSIONS or close.iloc[-1] < MIN_PRICE or history["Volume"].iloc[-1] < MIN_VOLUME:
             continue
 
-results_df = pd.DataFrame(buy_candidates)
-print(f"\nScan complete at {datetime.now().strftime('%Y-%m-%d %H:%M')} | Matches found: {len(results_df)}\n")
+        if strategy == SMA_CROSSOVER:
+            if len(close) <= SMA_SLOW_SESSIONS:
+                continue
+            fast, slow = compute_price_smas(close)
+            if fast.iloc[-2] <= slow.iloc[-2] and fast.iloc[-1] > slow.iloc[-1]:
+                signal = "Bullish"
+            elif fast.iloc[-2] >= slow.iloc[-2] and fast.iloc[-1] < slow.iloc[-1]:
+                signal = "Bearish"
+            else:
+                continue
+            results.append({
+                "Symbol": symbol.removesuffix(".NS"),
+                "Signal": signal,
+                "Close_INR": round(float(close.iloc[-1]), 2),
+                "SMA_50": round(float(fast.iloc[-1]), 2),
+                "SMA_200": round(float(slow.iloc[-1]), 2),
+            })
+            continue
 
-if not results_df.empty:
-    print(results_df.to_string(index=False))
-else:
-    print("No stocks met all Daily + Weekly Hilega Milega criteria on the latest session.")
+        if strategy == BREAKOUT:
+            reference = breakout_reference(history)
+            if reference is not None:
+                level, average_volume = reference
+                volume = history["Volume"].iloc[-1]
+                if close.iloc[-1] > level and 0 < average_volume < volume:
+                    results.append({
+                        "Symbol": symbol.removesuffix(".NS"),
+                        "Close_INR": round(float(close.iloc[-1]), 2),
+                        "Breakout_Level": round(float(level), 2),
+                        "Relative_Volume": round(float(volume / average_volume), 2),
+                    })
+            continue
+
+        d_rsi, d_ema, d_wma = compute_hm(close)
+        if strategy in RECLAIM_STRATEGIES:
+            if not reclaim_signals(strategy, d_rsi, d_ema, d_wma).iloc[-1]:
+                continue
+            weekly_close = close.resample("W-FRI").last().dropna()
+            week_cutoff = close.index[-1] if completed_through is None else completed_through
+            weekly_close = weekly_close.loc[:week_cutoff]
+            weekly_rsi = None
+            confirmation = "Insufficient history"
+            if len(weekly_close) >= 30:
+                w_rsi, w_ema, w_wma = compute_hm(weekly_close)
+                weekly_rsi = round(float(w_rsi.iloc[-1]), 2)
+                confirmation = "Confirmed" if w_rsi.iloc[-1] > 50 and w_ema.iloc[-1] > w_wma.iloc[-1] else "Unconfirmed"
+            results.append({
+                "Symbol": symbol.removesuffix(".NS"),
+                "Session": close.index[-1],
+                "Close_INR": round(float(close.iloc[-1]), 2),
+                "Daily_RSI": round(float(d_rsi.iloc[-1]), 2),
+                "Daily_EMA3": round(float(d_ema.iloc[-1]), 2),
+                "Daily_WMA21": round(float(d_wma.iloc[-1]), 2),
+                "Weekly_RSI": weekly_rsi,
+                "Weekly_Confirmation": confirmation,
+            })
+            continue
+
+        if strategy != WEEKLY_TREND:
+            cross_up = d_ema.iloc[-2] <= d_wma.iloc[-2] and d_ema.iloc[-1] > d_wma.iloc[-1]
+            if not (cross_up and d_rsi.iloc[-1] > 50 and close.iloc[-1] > close.iloc[-5:].mean()):
+                continue
+
+        weekly_rsi = None
+        if strategy != DAILY_CROSSOVER:
+            weekly_close = close.resample("W-FRI").last().dropna()
+            if len(weekly_close) < 30:
+                continue
+            w_rsi, w_ema, w_wma = compute_hm(weekly_close)
+            if not (w_rsi.iloc[-1] > 50 and w_ema.iloc[-1] > w_wma.iloc[-1]):
+                continue
+            weekly_rsi = round(float(w_rsi.iloc[-1]), 2)
+
+        results.append({
+            "Symbol": symbol.removesuffix(".NS"),
+            "Close_INR": round(float(close.iloc[-1]), 2),
+            "Daily_RSI": round(float(d_rsi.iloc[-1]), 2),
+            "Daily_EMA3": round(float(d_ema.iloc[-1]), 2),
+            "Daily_WMA21": round(float(d_wma.iloc[-1]), 2),
+            "Weekly_RSI": weekly_rsi,
+        })
+
+    if strategy == BREAKOUT:
+        return pd.DataFrame(results, columns=BREAKOUT_COLUMNS)
+    if strategy == SMA_CROSSOVER:
+        return pd.DataFrame(results, columns=SMA_CROSSOVER_COLUMNS)
+    if strategy in RECLAIM_STRATEGIES:
+        return pd.DataFrame(results, columns=RECLAIM_COLUMNS)
+    columns = RESULT_COLUMNS[:-1] if strategy == DAILY_CROSSOVER else RESULT_COLUMNS
+    return pd.DataFrame(results, columns=columns)
+
+
+def main():
+    try:
+        series_by_symbol = get_symbols(SCAN_UNIVERSE)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        raise SystemExit(f"Unable to load {SCAN_UNIVERSE} symbols: {exc}") from exc
+    print(f"Scanning {len(series_by_symbol)} NSE stocks ({SCAN_UNIVERSE})...", flush=True)
+
+    market = download_history(series_by_symbol)
+    for symbol in sorted(market.nse_fallbacks):
+        print(f"Using NSE price history for {symbol} ({len(market.prices[symbol])} trading sessions).")
+    for symbol, reason in market.missing.items():
+        print(f"NSE history unavailable for {symbol}: {reason}")
+
+    results = scan_strategy(market.prices)
+    print(f"Downloaded price history for {len(market.prices)}/{len(series_by_symbol)} symbols.")
+    if market.missing:
+        print(f"No price history for: {', '.join(market.missing)}")
+    completed = pd.Timestamp.now(tz="Asia/Kolkata")
+    print(f"\nScan complete at {completed:%Y-%m-%d %H:%M} | Matches found: {len(results)}\n")
+    if results.empty:
+        print("No stocks met all Daily + Weekly Hilega Milega criteria on the latest session.")
+    else:
+        print(results.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()

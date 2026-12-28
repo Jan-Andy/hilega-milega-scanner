@@ -1,0 +1,6 @@
+requests
+numpy
+pandas
+yfinance
+streamlit>=1.69,<2
+plotly>=6,<8
