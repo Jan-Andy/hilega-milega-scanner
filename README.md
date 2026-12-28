@@ -35,7 +35,11 @@ The app uses public data endpoints and runs without API keys, environment variab
 
 ## Installation and setup
 
-Clone a branch or revision containing `dashboard.py` and `requirements.txt`. If you already have that checkout, start with the virtual environment commands from the project directory.
+Use the commands for your operating system. If you already have the repository, switch to its folder and start with the virtual environment command.
+
+### macOS Terminal
+
+Check `python3 --version` for Python 3.11 or later. If macOS supplies an older version, use a newer installed interpreter such as Homebrew's `python3`.
 
 ```sh
 git clone https://github.com/Jan-Andy/hilega-milega-scanner.git
@@ -44,14 +48,33 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-On macOS, check `python3 --version` first. If the system version is older than 3.11, use an installed newer executable such as Homebrew's `/opt/homebrew/bin/python3` to create the virtual environment.
+### Windows PowerShell
+
+Check `py --version` for Python 3.11 or later. If your installation provides `python` instead of `py`, use `python` for the version check and the virtual environment command.
+
+```powershell
+git clone https://github.com/Jan-Andy/hilega-milega-scanner.git
+Set-Location hilega-milega-scanner
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Both setups run the virtual environment's Python directly.
 
 ## Usage
 
 ### Start the dashboard
 
+**macOS Terminal**
+
 ```sh
 .venv/bin/python -m streamlit run dashboard.py --server.address 127.0.0.1
+```
+
+**Windows PowerShell**
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run dashboard.py --server.address 127.0.0.1
 ```
 
 Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch between scanners and **Stock Strategy**.
@@ -63,8 +86,16 @@ Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch be
 
 ### Run the command-line scanner
 
+**macOS Terminal**
+
 ```sh
 .venv/bin/python hm_scanner.py
+```
+
+**Windows PowerShell**
+
+```powershell
+.\.venv\Scripts\python.exe hm_scanner.py
 ```
 
 The CLI runs **Daily + Weekly** and prints data coverage plus matching symbols, closing prices, daily RSI and its averages, and weekly RSI.
