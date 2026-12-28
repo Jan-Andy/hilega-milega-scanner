@@ -100,6 +100,12 @@ Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch be
 
 The CLI runs **Daily + Weekly** and prints data coverage plus matching symbols, closing prices, daily RSI and its averages, and weekly RSI.
 
+## Dashboard UI
+
+The interface is generated from Python in [dashboard.py](dashboard.py) using Streamlit, with Plotly for interactive charts. The [developer UI guide](docs/ui.md) maps the pages to their code and shows the expected Home, scanner, Stock Strategy, and Reclaim backtest views.
+
+![Hilega Milega dashboard Home with strategy shortcuts and an expanded sidebar](docs/ui/home.png)
+
 ## Backtest assumptions
 
 - **Stock Strategy** uses completed daily closes. Its long-only model uses the signal close as the reference entry, a stop two ATRs below entry, and a target twice the initial risk above entry. A close at the stop or target, below the 50-day SMA, or on a bearish pattern triggers an exit. The backtest shows gross closed-trade P/L, win rate, and compounded return, with open trades shown separately.
@@ -126,6 +132,9 @@ hilega-milega-scanner/
 ├── stock_strategy.py    # Single-stock signals and trade tracking
 ├── reclaim_backtest.py  # Single-stock and universe Reclaim backtests
 ├── requirements.txt     # Python dependencies
+├── docs/
+│   ├── ui.md            # Developer UI guide
+│   └── ui/              # Reference screenshots
 └── README.md
 ```
 
