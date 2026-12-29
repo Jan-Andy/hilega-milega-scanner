@@ -4,6 +4,8 @@
 
 ## Table of contents
 
+- [Scan all strategies](#scan-all-strategies)
+- [Weekly Swing Backtest](#weekly-swing-backtest)
 - [Choose a strategy](#choose-a-strategy)
 - [Features and strategy rules](#features-and-strategy-rules)
 - [Check the morning watchlist](#check-the-morning-watchlist)
@@ -14,6 +16,48 @@
 - [Backtest assumptions](#backtest-assumptions)
 - [Run the command-line scanner](#run-the-command-line-scanner)
 - [Scanner settings](#scanner-settings)
+
+## Scan all strategies
+
+On **Home → Scan the market**, click **Scan All Strategies**. Market Desk runs the market scanners and the 5-day paper-test scanner on one Nifty 500 price snapshot. It shows the signal session, coverage, and all matches grouped by strategy. When a price history ends early, the scan can fill recent bars from the official NSE archive if the listed series and last overlapping close match. The bearish **20-Day Breakdown** group checks for a close below the prior 20-session low with volume above the prior 20-session average.
+
+The **Top 10 buy setups** and **Top 10 sell setups** each show up to ten distinct stocks. Ranking uses the number of matching signal families, then signal-session volume relative to the previous 20 sessions. **Daily Crossover** and **Daily + Weekly** count as one family. **Weekly Trend** appears in the groups as context. If a stock has both bullish and bearish signals, it appears in the groups and is excluded from the ranked lists.
+
+### Backtest the Top 10 lists
+
+On **Home → Scan the market**, open **Backtest Top 10 Buy and Top 10 Sell** and click **Run Top 10 Backtest**. Each completed signal session rebuilds both shortlists with the same signal families, relative-volume tie-break, and mixed-signal exclusion. Weekly confirmation uses completed Friday-ending bars. The replay uses the current Nifty 500 constituent list and available historical bars. For dates with sparse vendor coverage, it can use NSE archive bars when the listed series and prior close match.
+
+Defaults are **60 signal sessions**, **10 sessions maximum per trade**, **2 × signal-day ATR 14** for the stop, **2R** for the target, **₹10,000 per trade**, and **10 bps per side**. You can change all six settings. Trades enter at the next market session’s open. Opening gaps fill at the open. When one bar touches both levels, the stop takes priority. The entry session counts as day one. Buys replay as longs and sells as simulated shorts. Each side allows one open trade per stock.
+
+The results show **closed trades, win rate, and net P/L after entry and exit costs** for each side. A win is a closed trade with positive net P/L. Open trades and trades with missing exit data are shown separately. Net P/L sums independent positions sized in whole shares at the selected budget. This simulation has no shared capital limit or short borrowing costs. Use **Show closed trade log** to inspect the fills.
+
+The **Cost sensitivity** table applies **10, 15, and 20 bps per side** to the same closed trades. The break-even cost is gross P/L divided by combined entry and exit turnover, expressed in bps per side. It shows a dash when there are no closed trades or gross P/L is negative even at zero cost.
+
+#### Sweep stops, targets, and holding periods
+
+In the same panel, select **Stop, target and holding sweep** and click **Run Top 10 Sweep**. The defaults test **120 settings per side** by combining stops of 0.5, 1, 1.5, 2 and 3 × ATR, targets of 0.25, 0.5, 0.75, 1, 1.5 and 2R, and holding periods of 3, 5, 10 and 20 trading sessions. The sweep reuses the same historical shortlists for every combination.
+
+A setting qualifies if its closed trades produce positive net P/L after entry and exit costs. For each side, Market Desk ranks qualifying settings by win rate, then net P/L, then closed-trade count. Use **Show all profitable settings** to see the rest of the ranked results. Treat these rankings as results for the selected sample.
+
+| Field | Meaning |
+| --- | --- |
+| Signal session | The completed trading day that produced the ranked list. A trade enters at the following session’s open. |
+| ATR 14 | Average True Range over 14 sessions. It measures typical price movement, including gaps from the previous close. |
+| Stop (× ATR 14) | With an entry of ₹100 and ATR of ₹4, a 1.5× stop is ₹6 away. A buy stops at ₹94 and a simulated short stops at ₹106. |
+| Target (R) | R is the entry-to-stop distance. In the same example, a 0.5R target is ₹3 away, at ₹103 for the buy or ₹97 for the short. |
+| Max holding sessions | The time limit in trading days, with the entry session counted as day one. |
+| Budget per trade | The entry notional used to size whole shares for each simulated trade. |
+| Cost per side | 10 basis points means 0.10% of the entry value plus 0.10% of the exit value. |
+
+**Signal families** are the entry rules counted in the ranking. Daily Crossover and Daily + Weekly share one family. The two Reclaims, 50/200-Day Crossover, the 20-day price break, and the 5-day paper-test crossover each contribute their own family when they match. Weekly Trend provides context and adds no ranking points.
+
+## Weekly Swing Backtest
+
+Open **Weekly Swing Backtest** from the side menu or **Home → Scan the market**. It ranks the Top 10 Buy candidates on the last trading close of each completed week, using the same signal families and relative-volume ranking as the combined scan. A qualifying trade buys at the next market open and sells only at its stop or target. Opening gaps fill at the open. When the same daily bar reaches both levels, the simulation counts the stop first. Positions can stay open for several weeks.
+
+The defaults use **26 training weeks** followed by **13 validation weeks**, **₹33,000 per trade**, a **2 × signal-day ATR 14 stop**, a **2R target**, and **15 bps per side**. Validation begins with an empty position book and uses the same settings as training. A training signal whose next open falls in validation is skipped. The comparison uses the current Nifty 500 constituent list.
+
+Each period reports **closed trades, win rate, and realized net P/L after costs**. Positions still open at the period boundary are valued separately at the last available close with estimated exit costs. The validation window may include later daily bars for exits after its last completed signal week. Use the trade log to see the weekly signal date, next-open entry, exit level, and whether the stop or target was reached.
 
 ## Choose a strategy
 
@@ -137,3 +181,121 @@ The CLI runs **Daily + Weekly** and prints data coverage plus matching symbols, 
 | Stock and Reclaim backtest lookback | `STOCK_HISTORY_YEARS` in `dashboard.py` | 3 years, subject to data availability |
 | Stop distance and target | `STOP_ATR_MULTIPLE` and `TARGET_R_MULTIPLE` in `stock_strategy.py` | 2 × ATR 14 and 2 × initial risk |
 | Reclaim backtest cost | **Cost per side (bps)** in the dashboard | 10 basis points, or 0.10% per side |
+
+## Chart Pattern Scanner
+
+Open **Chart Pattern Scanner** from the left menu or Home, choose **Daily** or
+**Weekly**, then select **Scan Nifty 500**. Adjust the recent signal window,
+pivot confirmation, price-level tolerance, range lookback, and
+minimum relative volume. Weekly candles use completed weeks and are labeled by
+Friday's date.
+
+- **Double Bottom (Buy)** and **Double Top (Sell)** use two confirmed swing
+  lows or highs within the selected tolerance. The intervening swing sets the
+  neckline, at least 2% from the paired swings. A signal appears on the first
+  close beyond the neckline after both pivots can be confirmed.
+- **Range Breakout (Buy)** and **Range Breakdown (Sell)** require a close
+  above the highest high or below the lowest low of the prior range candles.
+  The scanner defaults to a **2× minimum relative volume** for all patterns.
+  The signal candle must have at least twice the average volume over the
+  prior range lookback. Set the minimum to zero to disable the volume filter.
+- **Ascending Triangle (Buy)** and **Descending Triangle (Sell)** require
+  two alternating touches on each side within the lookback. The flat side
+  must be within the price-level tolerance. The other side needs rising lows
+  for Ascending Triangle or falling highs for Descending Triangle. The first
+  close through the flat level confirms the signal if the last pivot on the
+  other side still holds.
+- **Failed Breakdown (Buy)** trades below the lowest low of the prior range
+  and closes above it. **Failed Breakout (Sell)** trades above the highest high
+  of the prior range and closes below it. The chart marks the range level
+  and the wick that crossed it.
+- **Bull Flag (Buy)** and **Bear Flag (Sell)** require a three-bar move of at
+  least 8% followed by a 3–8 bar pause that retraces at most half the move.
+  The pause ends flat or against the pole by its highs and lows. A close
+  beyond the pause high or low in the direction of the pole confirms the
+  signal. The chart marks the pole, pause extremes, and confirmation level.
+- **Head and Shoulders (Sell)** and **Inverse Head and Shoulders (Buy)** use
+  three confirmed swing highs or lows, with the middle pivot extending at
+  least 2% past both shoulders and the shoulders within the selected tolerance.
+  The intervening pivots set the sloped neckline. The first close through it
+  confirms the signal if the head's extreme still holds.
+
+Click a result row or search for a matched stock in **Chart symbol**. The
+candlestick and volume chart marks the pattern's points, confirmation level,
+and signal candle. Change the visible candles and chart height, or use the
+chart toolbar to zoom and pan. For example, if the previous 20 candles topped
+out at ₹250 and the next candle closed at ₹254, a Range Breakout match shows
+the ₹250 line and a Buy marker at ₹254.
+
+### Weekly stop and target sweep
+
+Under **Chart Pattern Scanner → Weekly Stop and Target Sweep**, enter
+comma-separated stop and target multiples, select the patterns to backtest,
+and click **Run Nifty 500 Weekly Sweep**. Enter one stop and one target to
+run a fixed setup. The default grid tests 42 settings per pattern, using stops from
+0.5 to 3 × daily ATR 14 and targets from 0.25R to 3R. The replay uses the
+pattern rules on completed weekly candles with the volume filter off.
+
+Trades enter at the next market open and stay open until the stop or target.
+The defaults use ₹33,000 per trade, 15 bps per side, and 13 validation weeks
+after 26 separate training weeks. When both exits are touched in one candle,
+the stop takes priority. Sell signals run as simulated shorts with borrowing
+fees excluded.
+
+The validation ranking includes only settings with positive realized P/L
+after costs. It orders them by win rate and then realized P/L. The separate
+open-trades table estimates P/L at the final close and lists the positions
+still open for each pattern's highest-ranked setting. Open and missing-data
+positions are excluded from the realized ranking. Review the trade count and
+open P/L before comparing results.
+
+### Weekly paper-test watchlist
+
+Open **Chart Pattern Scanner → Weekly Paper-Test Watchlist** for the latest
+completed week's Nifty 500 matches. The **Double Bottom** setup uses a
+**3 × daily ATR 14 stop and 0.25R target**. **Range Breakout** and
+**Failed Breakdown** use the same stop and a **0.50R target**. All three
+use daily ATR from the signal session.
+
+Click **Refresh Weekly Watchlist** after the next market opens. Until a
+stock's opening price is available, the plan shows an estimate based on its
+signal close. The next-open entry column stays blank during that time. The
+watchlist uses the first market session after the signal week even when a
+stock's price for that session is missing. A later session's open cannot
+replace it.
+
+For example, with a next open of ₹100 and signal-day ATR of ₹4, the paper
+stop is ₹88. The Double Bottom target is ₹103. The Range Breakout and
+Failed Breakdown targets are ₹106. Hold for the stop or target and skip a new signal if you already
+have an open paper trade in that stock for the same setup.
+
+The **Status** column follows each paper entry from its opening session
+through the last completed daily candle. A closed trade shows the first
+exit session and simulated fill price. Opening gaps fill at the opening
+price. If both levels are touched after the open in the same candle, the
+stop takes priority. A missing exit bar is flagged separately from an open
+trade. Refresh the watchlist to update the statuses.
+
+The watchlist sizes each paper entry in whole shares using a ₹33,000 budget.
+Realized net P/L deducts 15 bps of the entry value and 15 bps of the exit
+value. Estimated open P/L uses the last completed close as a hypothetical
+exit and deducts the same costs. The dashboard totals realized and estimated
+open P/L separately for each pattern. Signals awaiting an entry or trades
+with missing exit data have blank P/L.
+
+### Carrying Failed Breakdown trades into later weeks
+
+The watchlist records a Failed Breakdown paper trade once the next-session
+open and a valid plan are available. **Tracked Failed Breakdown trades**
+keeps the original entry, shares, stop, target and costs even after the
+weekly signal list changes. A fresh signal for the same stock is skipped
+if the earlier trade was open at the new entry. Completed trades move to
+**Tracked closed trades** with their realized net P/L.
+
+Click **Refresh Weekly Watchlist** after the close, or turn on the sidebar's
+five-minute refresh while this page is open. Marks and exits use completed
+daily prices. If exit data is missing, the position remains tracked until
+its outcome can be verified. The records live in the running instance's
+Market Desk SQLite database at `~/.market-desk/portfolio.sqlite3` and persist
+across local app restarts. A cloud deployment needs persistent storage for
+its own database to survive instance replacement.

@@ -8,6 +8,10 @@ import yfinance as yf
 from plotly.subplots import make_subplots
 from yfinance.exceptions import YFException
 
+from chart_pattern_paper import WEEKLY_PAPER_TEST
+from chart_pattern_view import (
+    CHART_PATTERNS, chart_pattern_view, weekly_paper_test_guide, weekly_pattern_sweep_view, weekly_pattern_watchlist_view,
+)
 from hm_scanner import (
     BREAKOUT,
     BREAKOUT_SESSIONS,
@@ -61,6 +65,22 @@ from listing_calendar import (
     recent_listings,
     upcoming_listings,
 )
+from market_overview import PAPER_TEST, TOP_LIMIT, scan_market_overview
+from market_overview_backtest import (
+    BREAK_EVEN_COST_COLUMN,
+    COST_SENSITIVITY_COLUMNS,
+    BUY as TOP_BUY,
+    SELL as TOP_SELL,
+    DEFAULT_SWEEP_HOLDS as TOP_SWEEP_HOLDS,
+    DEFAULT_SWEEP_STOPS as TOP_SWEEP_STOPS,
+    DEFAULT_SWEEP_TARGETS as TOP_SWEEP_TARGETS,
+    TopSetupSettings,
+    WeeklySwingSettings,
+    backtest_top_setups,
+    backtest_weekly_swings,
+    sweep_top_setups,
+    top_setup_cost_sensitivity,
+)
 from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
 from research_brief import ai_stock_brief_view, holding_stock_brief_data
 from zerodha_view import handle_zerodha_callback
@@ -88,7 +108,7 @@ HOME = "Home"
 PORTFOLIO = "Portfolio"
 STOCK_STRATEGY = "Stock Strategy"
 RSI_SWEEP = "RSI Crossover Sweep"
-PAPER_TEST = "5-Day RSI Paper-Test Scanner"
+WEEKLY_SWING = "Weekly Swing Backtest"
 MORNING_WATCHLIST = "Morning Watchlist"
 STRATEGY_GUIDE = "Strategy Guide"
 STOCK_HISTORY_YEARS = 3
@@ -572,6 +592,10 @@ def home_view():
 
     listings = st.container()
     st.subheader("Scan the market")
+    all_strategies_view()
+    top_setups_backtest_view()
+    st.button(f"Open {WEEKLY_SWING}", on_click=go_to, args=(WEEKLY_SWING,))
+    st.button(f"Open {CHART_PATTERNS}", on_click=go_to, args=(CHART_PATTERNS,))
     with st.container(border=True):
         st.markdown(f"#### {MORNING_WATCHLIST}")
         st.caption("See up to five bullish and five bearish Nifty 500 setups from the last completed session.")
@@ -591,6 +615,379 @@ def home_view():
         sector_performance_view()
     with listings:
         listing_calendar_view()
+
+
+def all_strategies_view():
+    with st.container(border=True):
+        if st.button("Scan All Strategies", type="primary"):
+            try:
+                with st.spinner("Scanning Nifty 500 strategies…"):
+                    market, as_of = market_snapshot("NIFTY500")
+                    result = scan_market_overview(market, as_of, STRATEGY_DESCRIPTIONS, use_exchange_fallback=True)
+            except (requests.RequestException, ValueError, KeyError):
+                st.warning("The scan could not load usable market data. Try again shortly.")
+            else:
+                st.session_state["market_overview"] = (result, as_of)
+
+        snapshot = st.session_state.get("market_overview")
+        if snapshot is None:
+            return
+        result, as_of = snapshot
+        if result.session is None:
+            st.info("No completed price bars were available for the Nifty 500.")
+            return
+
+        st.caption(
+            f"Signal session {result.session:%d %b %Y} · {result.covered}/{result.total} symbols on that session "
+            f"· Price snapshot {as_of:%d %b %Y, %H:%M} IST. Each strategy applies its own history and volume rules."
+        )
+        if result.missing or result.off_session or result.recovered:
+            with st.expander("Data coverage"):
+                if result.recovered:
+                    st.write(f"Latest bars filled from NSE archives ({len(result.recovered)}): " + ", ".join(result.recovered))
+                if result.missing:
+                    st.write(f"Missing price history ({len(result.missing)}): " + ", ".join(result.missing))
+                if result.off_session:
+                    st.write(f"No usable bar for the signal session ({len(result.off_session)}): " + ", ".join(result.off_session))
+
+        st.caption(
+            "Watchlist signals for research. Ranked by distinct signal families, then by volume versus the prior "
+            "20 sessions. Daily Crossover and Daily + Weekly count as one family. Weekly Trend is shown with the "
+            "grouped matches. Stocks with opposing signals appear in the groups."
+        )
+        buy, sell = st.columns(2)
+        for box, label, ranked in (
+            (buy, f"Top {TOP_LIMIT} buy setups", result.top_buys),
+            (sell, f"Top {TOP_LIMIT} sell setups", result.top_sells),
+        ):
+            with box:
+                st.markdown(f"##### {label}")
+                if ranked.empty:
+                    st.info("No qualifying setups on this session.")
+                else:
+                    st.dataframe(
+                        ranked, hide_index=True, width="stretch",
+                        column_config={
+                            "Close (₹)": st.column_config.NumberColumn(
+                                format="%.2f", help="Closing price on the signal session, before any simulated entry.",
+                            ),
+                            "Signal families": st.column_config.NumberColumn(
+                                help="Distinct matching entry rules. Daily Crossover and Daily + Weekly count once.",
+                            ),
+                            "Relative volume": st.column_config.NumberColumn(
+                                format="%.2f×", help="Signal-session volume divided by average volume over the prior 20 sessions.",
+                            ),
+                            "Matched strategies": st.column_config.TextColumn(
+                                help="The specific strategies that matched this stock on the signal session.",
+                            ),
+                        },
+                    )
+
+        if result.mixed:
+            st.caption("Mixed signals: " + ", ".join(result.mixed))
+        st.markdown("##### Matches by strategy")
+        for strategy, matches in result.groups.items():
+            with st.expander(f"{strategy} · {len(matches)} matches"):
+                if matches.empty:
+                    st.caption("No matches on this session.")
+                else:
+                    st.dataframe(matches, hide_index=True, width="stretch")
+
+
+def top_setups_backtest_view():
+    with st.expander("Backtest Top 10 Buy and Top 10 Sell"):
+        st.caption(
+            "A signal session is the completed trading day used to rank the stocks. Entry is at the next session’s open. "
+            "ATR 14 measures recent price movement, including gaps. R is the entry-to-stop distance."
+        )
+        st.caption(
+            "For a ₹100 buy entry with ₹4 ATR, a 1.5 × ATR stop is ₹94. A 0.5R target is ₹103. "
+            "Sell setups simulate shorts with the stop above entry and target below it."
+        )
+        mode = st.radio("Comparison", ["Single setup", "Stop, target and holding sweep"], horizontal=True)
+        sweeping = mode == "Stop, target and holding sweep"
+        defaults = TopSetupSettings()
+        with st.form("top_setups_backtest"):
+            period, budget, costs = st.columns(3)
+            signal_sessions = period.selectbox(
+                "Signal sessions", [30, 60, 120, 250], index=1,
+                help="Number of past completed trading sessions on which to build the ranked lists. Earlier bars warm up the indicators.",
+            )
+            trade_budget = budget.number_input(
+                "Budget per trade (₹)", min_value=100, value=int(defaults.trade_budget), step=1000,
+                help="Entry budget for each independent trade. Whole shares are rounded down. P/L sums those trades.",
+            )
+            cost_bps = costs.number_input(
+                "Cost per side (bps)", min_value=0, max_value=9999, value=defaults.cost_bps,
+                help="Cost applied separately to the entry and exit value. 10 bps means 0.10% on each side.",
+            )
+            stop, target, holding = st.columns(3)
+            if sweeping:
+                stops = stop.text_input(
+                    "Stops (× ATR 14)", ", ".join(map(str, TOP_SWEEP_STOPS)),
+                    help="Comma-separated multiples of the 14-session Average True Range on the signal day.",
+                )
+                targets = target.text_input(
+                    "Targets (R)", ", ".join(map(str, TOP_SWEEP_TARGETS)),
+                    help="Comma-separated multiples of R, the distance from entry to the initial stop.",
+                )
+                holds = holding.text_input(
+                    "Holding periods (sessions)", ", ".join(map(str, TOP_SWEEP_HOLDS)),
+                    help="Comma-separated whole numbers from 1 to 60. The entry session counts as day one.",
+                )
+                submitted = st.form_submit_button("Run Top 10 Sweep", type="primary")
+            else:
+                stop_atr = stop.number_input(
+                    "Stop (× ATR 14)", min_value=0.25, value=defaults.stop_atr, step=0.25,
+                    help="Distance from entry to stop, measured in multiples of the signal session’s ATR 14. ATR ₹4 × 1.5 gives a ₹6 stop distance.",
+                )
+                target_r = target.number_input(
+                    "Target (R)", min_value=0.25, value=defaults.target_r, step=0.25,
+                    help="Distance from entry to target, in multiples of the stop distance. A 0.5R target on ₹6 of risk is ₹3 away.",
+                )
+                holding_sessions = holding.number_input(
+                    "Max holding sessions", min_value=1, max_value=60, value=defaults.holding_sessions,
+                    help="Maximum trading days to hold an open position. The entry session counts as day one.",
+                )
+                submitted = st.form_submit_button("Run Top 10 Backtest", type="primary")
+
+        result_key = "top_setups_sweep_result" if sweeping else "top_setups_backtest_result"
+        if submitted:
+            inputs = {"signal_sessions": signal_sessions, "trade_budget": trade_budget, "cost_bps": cost_bps}
+            try:
+                if sweeping:
+                    stop_values = sweep_multipliers(stops, "stop multiples")
+                    target_values = sweep_multipliers(targets, "target multiples")
+                    hold_values = sweep_multipliers(holds, "holding periods")
+                    if any(not days.is_integer() for days in hold_values):
+                        raise ValueError("Holding periods must be whole numbers.")
+                    settings = TopSetupSettings(**inputs)
+                else:
+                    settings = TopSetupSettings(
+                        **inputs, holding_sessions=holding_sessions, stop_atr=stop_atr, target_r=target_r,
+                    )
+                with st.spinner("Rebuilding historical shortlists and replaying both sides…"):
+                    market, as_of = reclaim_universe_history()
+                    if sweeping:
+                        result = sweep_top_setups(
+                            market, as_of, settings, stops=stop_values, targets=target_values,
+                            holding_periods=tuple(map(int, hold_values)), fill_exchange_gaps=True,
+                        )
+                    else:
+                        result = backtest_top_setups(market, as_of, settings, fill_exchange_gaps=True)
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                st.error(f"Could not complete the backtest. {exc}")
+            else:
+                st.session_state[result_key] = (result, settings)
+
+        previous = st.session_state.get(result_key)
+        if previous is None:
+            return
+        result, settings = previous
+        coverage = result.coverage
+        if coverage.first_session is None:
+            st.info("No completed price history was available for the backtest.")
+            return
+        st.caption(
+            f"{coverage.sessions} signal sessions ({coverage.first_session:%d %b %Y} to {coverage.last_session:%d %b %Y}) "
+            f"· History for {coverage.covered}/{coverage.total} current constituents "
+            f"· ₹{settings.trade_budget:,.0f} per trade · {settings.cost_bps} bps per side"
+        )
+        if coverage.archive_fills:
+            st.caption(f"Filled {coverage.archive_fills} missing price bars from the NSE archive.")
+        st.caption(
+            "Wins and P/L use closed trades after entry and exit costs. Trade sizing uses whole shares. "
+            "The simulation uses today’s Nifty 500 constituent list and excludes short borrowing costs."
+        )
+        columns = top_setup_result_columns()
+        if sweeping:
+            counts = result.profitable["Side"].value_counts()
+            st.caption(
+                f"{result.tested} settings tested per side · "
+                f"{counts.get(TOP_BUY, 0)} profitable Buy settings · {counts.get(TOP_SELL, 0)} profitable Sell settings."
+            )
+            for side in (TOP_BUY, TOP_SELL):
+                if side not in counts:
+                    st.info(f"No {side} settings finished with positive net P/L.")
+            if not result.winners.empty:
+                st.markdown("##### Highest win rate among profitable settings")
+                st.caption("Ties are ranked by higher net P/L, then more closed trades.")
+                st.dataframe(result.winners, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+                if st.checkbox("Show all profitable settings", key="top_setups_all_profitable"):
+                    st.dataframe(result.profitable, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+        else:
+            st.caption(f"{settings.holding_sessions} sessions max · {settings.stop_atr:g} × ATR / {settings.target_r:g}R")
+            st.dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+            st.markdown("##### Cost sensitivity")
+            st.caption(
+                "These costs are applied to the same closed trades on entry and exit. A dash for break-even means "
+                "there were no closed trades or the side lost money before fees."
+            )
+            st.dataframe(
+                top_setup_cost_sensitivity(result.trades), hide_index=True, width="stretch", placeholder="—",
+                column_config={
+                    "Side": columns["Side"],
+                    "Closed trades": columns["Closed trades"],
+                    **{
+                        column: st.column_config.NumberColumn(
+                            format="%.2f", help=f"Net P/L after charging {bps} basis points on both entry and exit.",
+                        )
+                        for bps, column in COST_SENSITIVITY_COLUMNS.items()
+                    },
+                    BREAK_EVEN_COST_COLUMN: st.column_config.NumberColumn(
+                        format="%.2f", help="Fee per side at which closed-trade P/L reaches zero, before rounding each trade.",
+                    ),
+                },
+            )
+            if not result.trades.empty and st.checkbox("Show closed trade log", key="top_setups_trade_log"):
+                st.dataframe(
+                    result.trades, hide_index=True, width="stretch",
+                    column_config={
+                        "Side": columns["Side"],
+                        "Symbol": st.column_config.TextColumn(help="NSE ticker on the ranked list."),
+                        "List rank": st.column_config.NumberColumn(help="Position on the buy or sell list on the signal session."),
+                        "Signal session": st.column_config.DateColumn(
+                            format="DD MMM YYYY", help="Completed trading date on which the stock earned its rank.",
+                        ),
+                        "Entry session": st.column_config.DateColumn(
+                            format="DD MMM YYYY", help="Next market session. The trade enters at its opening price.",
+                        ),
+                        "Exit session": st.column_config.DateColumn(
+                            format="DD MMM YYYY", help="Session when the stop, target, or holding limit was reached.",
+                        ),
+                        "Entry (₹)": st.column_config.NumberColumn(help="Simulated entry price per share."),
+                        "Exit (₹)": st.column_config.NumberColumn(help="Simulated exit price per share."),
+                        "Quantity": st.column_config.NumberColumn(help="Whole shares sized from the per-trade budget."),
+                        "Stop (₹)": st.column_config.NumberColumn(help="Initial loss exit level per share."),
+                        "Target (₹)": st.column_config.NumberColumn(help="Initial profit exit level per share."),
+                        "Exit reason": st.column_config.TextColumn(help="Stop loss, target, or exit at the holding limit."),
+                        "Net P/L (₹)": columns["Net P/L (₹)"],
+                    },
+                )
+
+
+def weekly_swing_view():
+    st.title(WEEKLY_SWING)
+    st.caption(
+        "Rank the Top 10 Buy setups at each completed week’s last close. Buy at the next market open and hold "
+        "until the stop or target is reached. Training and validation start with separate positions and use the same settings."
+    )
+    defaults = WeeklySwingSettings()
+    with st.form("weekly_swing_backtest"):
+        training, validation, budget = st.columns(3)
+        training_weeks = training.number_input(
+            "Training weeks", min_value=4, max_value=104, value=defaults.training_weeks,
+            help="Earlier completed weeks for comparing the entered rules. These trades are kept separate from validation.",
+        )
+        validation_weeks = validation.number_input(
+            "Validation weeks", min_value=4, max_value=52, value=defaults.validation_weeks,
+            help="Most recent completed weeks. The entered settings are applied as-is, with an empty portfolio at the start.",
+        )
+        trade_budget = budget.number_input(
+            "Budget per trade (₹)", min_value=100, value=int(defaults.trade_budget), step=1000,
+            help="Budget for buying whole shares in each simulated trade. Positions are sized independently.",
+        )
+        stop, target, costs = st.columns(3)
+        stop_atr = stop.number_input(
+            "Stop (× ATR 14)", min_value=0.25, value=defaults.stop_atr, step=0.25,
+            help="Stop distance calculated from the 14-session average true range on the signal date.",
+        )
+        target_r = target.number_input(
+            "Target (R)", min_value=0.25, value=defaults.target_r, step=0.25,
+            help="Target distance as a multiple of the entry-to-stop distance. 2R sets the target twice as far away as the stop.",
+        )
+        cost_bps = costs.number_input(
+            "Cost per side (bps)", min_value=0, max_value=9999, value=defaults.cost_bps,
+            help="Cost charged on entry and again on exit. 15 bps is 0.15% per side.",
+        )
+        submitted = st.form_submit_button("Run Weekly Swing Backtest", type="primary")
+
+    if submitted:
+        settings = WeeklySwingSettings(training_weeks, validation_weeks, stop_atr, target_r, trade_budget, cost_bps)
+        try:
+            with st.spinner("Rebuilding weekly shortlists and replaying stops and targets…"):
+                market, as_of = reclaim_universe_history()
+                result = backtest_weekly_swings(market, as_of, settings, fill_exchange_gaps=True)
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            st.error(f"Could not complete the weekly swing backtest. {exc}")
+        else:
+            st.session_state["weekly_swing_result"] = (result, settings)
+
+    previous = st.session_state.get("weekly_swing_result")
+    if previous is None:
+        return
+    result, settings = previous
+    validation = result.summary.iloc[-1]
+    st.subheader("Validation results")
+    st.caption(
+        f"Signals {validation['First signal session']:%d %b %Y} to {validation['Last signal session']:%d %b %Y} "
+        f"· Prices through {validation['Prices through']:%d %b %Y}"
+    )
+    closed, win, pnl = st.columns(3)
+    win_rate = validation["Win rate (%)"]
+    closed.metric("Closed trades", int(validation["Closed trades"]))
+    win.metric("Win rate", f"{win_rate:.2f}%" if pd.notna(win_rate) else "—")
+    pnl.metric(
+        "Net P/L after costs", f"₹{validation['Net P/L (₹)']:,.2f}",
+        help="Realized P/L from validation trades that hit a stop or target, with entry and exit costs deducted.",
+    )
+
+    st.subheader("Training and validation")
+    st.caption(
+        f"History for {result.coverage.covered}/{result.coverage.total} current Nifty 500 members "
+        f"· {settings.stop_atr:g} × ATR / {settings.target_r:g}R "
+        f"· ₹{settings.trade_budget:,.0f} per trade · {settings.cost_bps} bps per side"
+    )
+    columns = {
+        **top_setup_result_columns(),
+        **{
+            name: st.column_config.DateColumn(format="DD MMM YYYY", help=description)
+            for name, description in {
+                "First signal session": "First completed week-end close used to rank stocks in this period.",
+                "Last signal session": "Most recent completed week-end close used in this period.",
+                "Prices through": "Last completed price bar used to monitor exits and estimate open P/L.",
+            }.items()
+        },
+        "Open P/L estimate (₹)": st.column_config.NumberColumn(
+            format="%.2f", help="Estimated P/L if known open positions were sold at the last available close, after hypothetical costs.",
+        ),
+        "P/L incl. open (₹)": st.column_config.NumberColumn(
+            format="%.2f", help="Realized P/L plus the estimated P/L of known open positions.",
+        ),
+    }
+    st.dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+    st.caption(
+        "Unfilled entries and trades with missing exit bars are excluded from win rate and realized P/L. "
+        "Open positions are marked separately at the period-end close. Positions do not carry from training into validation."
+    )
+    if result.coverage.archive_fills:
+        st.caption(f"Filled {result.coverage.archive_fills} missing price bars from the NSE archive.")
+    if not result.trades.empty and st.checkbox("Show weekly closed trade log"):
+        st.dataframe(
+            result.trades.drop(columns="Side"), hide_index=True, width="stretch",
+            column_config={
+                **{name: st.column_config.DateColumn(format="DD MMM YYYY") for name in ("Signal session", "Entry session", "Exit session")},
+                "Net P/L (₹)": columns["Net P/L (₹)"],
+            },
+        )
+
+
+def top_setup_result_columns():
+    return {
+        "Side": st.column_config.TextColumn(help="Buy replays long trades. Sell replays simulated short trades."),
+        "Closed trades": st.column_config.NumberColumn(help="Trades with both an entry and a known exit."),
+        "Wins": st.column_config.NumberColumn(help="Closed trades with positive P/L after costs."),
+        "Win rate (%)": st.column_config.NumberColumn(format="%.2f", help="Wins divided by closed trades, as a percentage."),
+        "Net P/L (₹)": st.column_config.NumberColumn(format="%.2f", help="Profit or loss in rupees after entry and exit costs."),
+        "Open trades": st.column_config.NumberColumn(help="Filled trades whose exit was still pending at the end of the replay."),
+        "Missing exit data": st.column_config.NumberColumn(help="Filled trades excluded from P/L because a required price bar was missing."),
+        "Skipped or unfilled": st.column_config.NumberColumn(
+            help="Signals without an eligible fill, including overlapping trades or missing next opens.",
+        ),
+        "Stop (× ATR 14)": st.column_config.NumberColumn(help="Multiple of signal-day ATR 14 used to set the stop distance."),
+        "Target (R)": st.column_config.NumberColumn(help="Multiple of the entry-to-stop distance used to set the target."),
+        "Max holding sessions": st.column_config.NumberColumn(help="Maximum holding time in trading sessions, counting entry as day one."),
+    }
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1791,12 +2188,13 @@ def main():
         st.subheader("Explore")
         strategy = st.radio(
             "Page or strategy", [HOME, PORTFOLIO, LONG_TERM_HOLDINGS, MORNING_WATCHLIST, STOCK_STRATEGY,
-             RSI_SWEEP, PAPER_TEST, STRATEGY_GUIDE, *STRATEGY_DESCRIPTIONS],
+             RSI_SWEEP, WEEKLY_SWING, CHART_PATTERNS, PAPER_TEST, STRATEGY_GUIDE, *STRATEGY_DESCRIPTIONS],
             key="active_strategy", label_visibility="collapsed",
         )
         st.toggle(
             "Refresh prices every 5 minutes", key="auto_refresh_prices",
-            help="Refreshes the Morning Watchlist, active scanner, or Stock Strategy Signals while this dashboard is open.",
+            help="Refreshes the Morning Watchlist, Weekly Paper-Test Watchlist, active scanner, or Stock Strategy Signals "
+                 "while this dashboard is open.",
         )
 
     if strategy == HOME:
@@ -1817,6 +2215,29 @@ def main():
 
     if strategy == RSI_SWEEP:
         rsi_sweep_page()
+        return
+    if strategy == WEEKLY_SWING:
+        weekly_swing_view()
+        return
+    if strategy == CHART_PATTERNS:
+        st.title(CHART_PATTERNS)
+        tab_key = "chart_pattern_tab"
+        weekly_paper_test_guide(tab_key)
+        scan_tab, sweep_tab, paper_tab = st.tabs(
+            ["Scanner", "Weekly Stop and Target Sweep", WEEKLY_PAPER_TEST],
+            key=tab_key, on_change="rerun",
+        )
+        if scan_tab.open:
+            with scan_tab:
+                chart_pattern_view(market_snapshot, stock_picker)
+        if sweep_tab.open:
+            with sweep_tab:
+                weekly_pattern_sweep_view(reclaim_universe_history, sweep_multipliers)
+        if paper_tab.open:
+            with paper_tab:
+                weekly_pattern_watchlist_view(reclaim_universe_history, stock_snapshot)
+        if paper_tab.open:
+            enable_live_price_timer()
         return
     if strategy == PAPER_TEST:
         paper_test_scanner_view()

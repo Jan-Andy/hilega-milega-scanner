@@ -29,6 +29,7 @@ HM_RSI_RECLAIM = "Hilega Milega RSI Reclaim"
 OVERSOLD_RECLAIM = "Oversold Reclaim"
 RECLAIM_STRATEGIES = (HM_RSI_RECLAIM, OVERSOLD_RECLAIM)
 BREAKOUT = "Breakout"
+BREAKDOWN = "20-Day Breakdown"
 BREAKOUT_SESSIONS = 20
 SMA_CROSSOVER = "50/200-Day Crossover"
 SMA_FAST_SESSIONS = 50
@@ -46,6 +47,7 @@ RESULT_COLUMNS = [
 ]
 RECLAIM_COLUMNS = ["Symbol", "Session", *RESULT_COLUMNS[1:], "Weekly_Confirmation"]
 BREAKOUT_COLUMNS = ["Symbol", "Close_INR", "Breakout_Level", "Relative_Volume"]
+BREAKDOWN_COLUMNS = ["Symbol", "Close_INR", "Breakdown_Level", "Relative_Volume"]
 SMA_CROSSOVER_COLUMNS = ["Symbol", "Signal", "Close_INR", "SMA_50", "SMA_200"]
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
@@ -211,21 +213,22 @@ class MarketHistory:
     missing: dict[str, str]
 
 
-def nse_cash_session(date):
+def nse_cash_session(date, *, include_open=False):
     response = requests.get(NSE_CASH_ARCHIVE.format(date=date), headers={"User-Agent": USER_AGENT}, timeout=15)
     if response.status_code == 404:
         return None
     response.raise_for_status()
+    columns = {**NSE_CASH_COLUMNS, "OpnPric": "Open"} if include_open else NSE_CASH_COLUMNS
     try:
         data = pd.read_csv(
             io.BytesIO(response.content), compression="zip",
-            usecols=["TradDt", "TckrSymb", "SctySrs", "ISIN", *NSE_CASH_COLUMNS],
+            usecols=["TradDt", "TckrSymb", "SctySrs", "ISIN", *columns],
             dtype={"TckrSymb": str, "SctySrs": str},
         )
     except BadZipFile as exc:
         raise ValueError(f"Invalid NSE cash archive for {date:%d %b %Y}.") from exc
     data["Date"] = pd.to_datetime(data.pop("TradDt"), format="%Y-%m-%d")
-    data = data.loc[data["Date"].eq(date)].rename(columns=NSE_CASH_COLUMNS)
+    data = data.loc[data["Date"].eq(date)].rename(columns=columns)
     if data.empty:
         raise ValueError(f"NSE cash archive has no rows for {date:%d %b %Y}.")
     return data
@@ -302,14 +305,16 @@ def download_history(series_by_symbol, *, years=1):
     return market
 
 
-def breakout_reference(history):
+def breakout_reference(history, *, bearish=False):
     # Exclude the signal session from both reference values.
-    if "High" not in history or len(history) <= BREAKOUT_SESSIONS:
+    column = "Low" if bearish else "High"
+    if column not in history or len(history) <= BREAKOUT_SESSIONS:
         return None
-    previous = history.iloc[-(BREAKOUT_SESSIONS + 1) : -1][["High", "Volume"]]
+    previous = history.iloc[-(BREAKOUT_SESSIONS + 1) : -1][[column, "Volume"]]
     if previous.isna().any().any():
         return None
-    return previous["High"].max(), previous["Volume"].mean()
+    level = previous[column].min() if bearish else previous[column].max()
+    return level, previous["Volume"].mean()
 
 
 def compute_price_smas(close):
@@ -334,7 +339,7 @@ def reclaim_signals(strategy, rsi, ema, wma):
 
 
 def scan_strategy(prices, strategy=DAILY_WEEKLY, *, completed_through=None):
-    if strategy not in (DAILY_WEEKLY, DAILY_CROSSOVER, WEEKLY_TREND, BREAKOUT, SMA_CROSSOVER, *RECLAIM_STRATEGIES):
+    if strategy not in (DAILY_WEEKLY, DAILY_CROSSOVER, WEEKLY_TREND, BREAKOUT, BREAKDOWN, SMA_CROSSOVER, *RECLAIM_STRATEGIES):
         raise ValueError(f"Unknown strategy: {strategy}")
 
     results = []
@@ -362,16 +367,20 @@ def scan_strategy(prices, strategy=DAILY_WEEKLY, *, completed_through=None):
             })
             continue
 
-        if strategy == BREAKOUT:
-            reference = breakout_reference(history)
+        if strategy in (BREAKOUT, BREAKDOWN):
+            bearish = strategy == BREAKDOWN
+            reference = breakout_reference(history, bearish=bearish)
             if reference is not None:
                 level, average_volume = reference
                 volume = history["Volume"].iloc[-1]
-                if close.iloc[-1] > level and 0 < average_volume < volume:
+                latest = close.iloc[-1]
+                breached = 0 < latest < level if bearish else latest > level
+                if breached and 0 < average_volume < volume:
+                    level_column = "Breakdown_Level" if bearish else "Breakout_Level"
                     results.append({
                         "Symbol": symbol.removesuffix(".NS"),
-                        "Close_INR": round(float(close.iloc[-1]), 2),
-                        "Breakout_Level": round(float(level), 2),
+                        "Close_INR": round(float(latest), 2),
+                        level_column: round(float(level), 2),
                         "Relative_Volume": round(float(volume / average_volume), 2),
                     })
             continue
@@ -409,6 +418,8 @@ def scan_strategy(prices, strategy=DAILY_WEEKLY, *, completed_through=None):
         weekly_rsi = None
         if strategy != DAILY_CROSSOVER:
             weekly_close = close.resample("W-FRI").last().dropna()
+            if completed_through is not None:
+                weekly_close = weekly_close.loc[:completed_through]
             if len(weekly_close) < 30:
                 continue
             w_rsi, w_ema, w_wma = compute_hm(weekly_close)
@@ -427,6 +438,8 @@ def scan_strategy(prices, strategy=DAILY_WEEKLY, *, completed_through=None):
 
     if strategy == BREAKOUT:
         return pd.DataFrame(results, columns=BREAKOUT_COLUMNS)
+    if strategy == BREAKDOWN:
+        return pd.DataFrame(results, columns=BREAKDOWN_COLUMNS)
     if strategy == SMA_CROSSOVER:
         return pd.DataFrame(results, columns=SMA_CROSSOVER_COLUMNS)
     if strategy in RECLAIM_STRATEGIES:

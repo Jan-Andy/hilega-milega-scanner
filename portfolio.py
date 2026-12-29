@@ -45,6 +45,23 @@ CREATE TABLE IF NOT EXISTS paper_trades (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_paper_trade_per_symbol
 ON paper_trades (symbol) WHERE exit_date IS NULL;
+CREATE TABLE IF NOT EXISTS weekly_pattern_trades (
+    pattern TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    signal_date TEXT NOT NULL,
+    entry_date TEXT NOT NULL CHECK (entry_date > signal_date),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    entry_price REAL NOT NULL CHECK (entry_price > 0),
+    stop REAL NOT NULL CHECK (stop > 0 AND stop < entry_price),
+    target REAL NOT NULL CHECK (target > entry_price),
+    cost_bps INTEGER NOT NULL CHECK (cost_bps >= 0 AND cost_bps < 10000),
+    exit_date TEXT CHECK (exit_date >= entry_date),
+    exit_price REAL CHECK (exit_price > 0),
+    exit_status TEXT CHECK (exit_status IN ('Stop loss hit', 'Target hit')),
+    PRIMARY KEY (pattern, symbol, signal_date)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_weekly_pattern_trade_per_symbol
+ON weekly_pattern_trades (pattern, symbol) WHERE exit_date IS NULL;
 """
 
 
@@ -169,6 +186,46 @@ class PortfolioStore:
             )
             if not closed.rowcount:
                 raise ValueError("Choose an open trade and an exit date on or after its entry date.")
+
+
+    def weekly_pattern_trades(self):
+        with self._connect() as connection:
+            return self._weekly_pattern_rows(connection)
+
+    def _weekly_pattern_rows(self, connection):
+        return [dict(row) for row in connection.execute(
+            "SELECT * FROM weekly_pattern_trades ORDER BY entry_date DESC, pattern, symbol"
+        )]
+
+    def sync_weekly_pattern_trades(self, entries, exits):
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(
+                """
+                UPDATE weekly_pattern_trades
+                SET exit_date = :exit_date, exit_price = :exit_price, exit_status = :exit_status
+                WHERE pattern = :pattern AND symbol = :symbol AND signal_date = :signal_date
+                  AND exit_date IS NULL
+                """,
+                exits,
+            )
+            connection.executemany(
+                """
+                INSERT INTO weekly_pattern_trades (
+                    pattern, symbol, signal_date, entry_date, quantity, entry_price, stop, target,
+                    cost_bps, exit_date, exit_price, exit_status
+                )
+                SELECT :pattern, :symbol, :signal_date, :entry_date, :quantity, :entry_price, :stop, :target,
+                       :cost_bps, :exit_date, :exit_price, :exit_status
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM weekly_pattern_trades WHERE pattern = :pattern AND symbol = :symbol
+                    AND (exit_date IS NULL OR exit_date >= :entry_date)
+                )
+                ON CONFLICT(pattern, symbol, signal_date) DO NOTHING
+                """,
+                entries,
+            )
+            return self._weekly_pattern_rows(connection)
 
 
 @dataclass
