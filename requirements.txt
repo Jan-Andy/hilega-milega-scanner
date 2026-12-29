@@ -4,3 +4,5 @@ pandas
 yfinance
 streamlit>=1.69,<2
 plotly>=6,<8
+kiteconnect>=5,<6
+openai>=2,<3

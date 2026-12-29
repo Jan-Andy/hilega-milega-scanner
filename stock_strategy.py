@@ -1,4 +1,5 @@
 import re
+from math import isfinite
 from dataclasses import dataclass
 
 import pandas as pd
@@ -61,6 +62,73 @@ def completed_daily_history(history, as_of, *, required_columns=("High", "Low", 
     return completed.loc[~completed.index.duplicated(keep="last")]
 
 
+def sector_performance(market, sectors, as_of, *, quotes=None):
+    closes = _sector_close_series(market.prices, completed_daily_cutoff(as_of))
+    dates = sorted({date for series in closes.values() for date in series.index})
+    if len(dates) < 2:
+        return None, None, pd.DataFrame(), pd.DataFrame()
+
+    previous, session = dates[-2:]
+    today = as_of.tz_convert("Asia/Kolkata").tz_localize(None).normalize()
+    stocks = pd.DataFrame()
+    if quotes is not None and today > session and quotes.timestamp.tz_localize(None).normalize() == today:
+        current = quotes.prices.loc[quotes.prices.index.isin(sectors)]
+        stocks = _sector_changes(current.itertuples(name=None), sectors)
+        if not stocks.empty:
+            previous, session = session, today
+    if stocks.empty:
+        stocks = _sector_stock_moves(closes, sectors, previous, session)
+    if stocks.empty:
+        return previous, session, pd.DataFrame(), stocks
+
+    summary = stocks.groupby("Sector", as_index=False).agg(
+        **{"Average move (%)": ("Change", "mean"), "Stocks": ("Change", "size"),
+           "Up": ("Up", "sum"), "Down": ("Down", "sum")},
+    )
+    move = summary["Average move (%)"].round(2)
+    summary["Direction"] = "Flat"
+    summary.loc[move > 0, "Direction"] = "Green"
+    summary.loc[move < 0, "Direction"] = "Red"
+    return previous, session, summary, stocks
+
+
+def _sector_close_series(prices, cutoff):
+    closes = {}
+    for symbol, history in prices.items():
+        if "Close" not in history:
+            continue
+        close = history["Close"].dropna().sort_index()
+        if close.index.tz is not None:
+            close.index = close.index.tz_convert("Asia/Kolkata").tz_localize(None)
+        close.index = close.index.normalize()
+        close = close.loc[(close.index < cutoff) & ~close.index.duplicated(keep="last")]
+        closes[symbol] = close.tail(2)
+    return closes
+
+
+def _sector_stock_moves(closes, sectors, previous, session):
+    pairs = (
+        (symbol, series.loc[previous], series.loc[session]) for symbol, series in closes.items()
+        if previous in series.index and session in series.index
+    )
+    return _sector_changes(pairs, sectors)
+
+
+def _sector_changes(pairs, sectors):
+    rows = []
+    for symbol, before, after in pairs:
+        if not (isfinite(before) and isfinite(after) and before > 0 and after > 0):
+            continue
+        rows.append({
+            "Sector": sectors.get(symbol, "Unclassified"),
+            "Symbol": symbol.removesuffix(".NS"),
+            "Change": 100 * (after / before - 1),
+            "Up": int(after > before),
+            "Down": int(after < before),
+        })
+    return pd.DataFrame(rows)
+
+
 def average_true_range(history):
     previous_close = history["Close"].shift()
     true_range = pd.concat([
@@ -73,6 +141,14 @@ def average_true_range(history):
     seeded = true_range.iloc[ATR_PERIOD - 1:].copy()
     seeded.iloc[0] = true_range.iloc[:ATR_PERIOD].mean()
     return seeded.ewm(alpha=1 / ATR_PERIOD, adjust=False).mean().reindex(history.index)
+
+
+def long_atr_levels(entry, signal_atr, stop_atr, target_r):
+    risk = stop_atr * signal_atr
+    stop = entry - risk
+    if not 0 < stop < entry:
+        return None
+    return stop, entry + target_r * risk
 
 
 def analyze_stock(history):

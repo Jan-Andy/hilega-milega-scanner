@@ -1,5 +1,8 @@
 import io
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
+from zipfile import BadZipFile
 
 import requests
 import numpy as np
@@ -14,8 +17,11 @@ MIN_SESSIONS = 150          # Minimum daily trading sessions
 # ----------------
 
 NIFTY500_CSV = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+NSE_NIFTY500_QUOTES = "https://www.nseindia.in/api/equity-stock-indices?index=NIFTY%20500"
 NSE_EQUITY_CSV = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 NSE_HISTORY_CSV = "https://www.nseindia.com/api/historicalOR/generateSecurityWiseHistoricalData"
+NSE_CASH_ARCHIVE = "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{date:%Y%m%d}_F_0000.csv.zip"
+NSE_CASH_COLUMNS = {"HghPric": "High", "LwPric": "Low", "ClsPric": "Close", "TtlTradgVol": "Volume"}
 DAILY_WEEKLY = "Daily + Weekly"
 DAILY_CROSSOVER = "Daily Crossover"
 WEEKLY_TREND = "Weekly Trend"
@@ -68,6 +74,48 @@ def get_symbol_directory():
             if symbol and name:
                 directory.setdefault(symbol, name)
     return directory
+
+
+@dataclass
+class Nifty500Quotes:
+    timestamp: pd.Timestamp
+    prices: pd.DataFrame
+    quote_times: pd.Series | None = None
+
+
+def get_nifty500_quotes():
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+        "Referer": "https://www.nseindia.in/market-data/live-equity-market",
+    }
+    response = requests.get(NSE_NIFTY500_QUOTES, headers=headers, timeout=15)
+    response.raise_for_status()
+    payload = response.json()
+    timestamp = pd.to_datetime(payload["timestamp"], format="%d-%b-%Y %H:%M:%S").tz_localize("Asia/Kolkata")
+    prices = pd.DataFrame(
+        payload["data"], columns=["symbol", "lastPrice", "previousClose", "lastUpdateTime"],
+    )
+    quote_times = pd.to_datetime(
+        prices["lastUpdateTime"], format="mixed", errors="coerce",
+    ).dt.tz_localize("Asia/Kolkata")
+    quote_dates = quote_times.dt.tz_localize(None).dt.normalize()
+    symbols = prices["symbol"].fillna("").astype(str).str.strip().str.upper()
+    prices = prices.loc[quote_dates.eq(timestamp.tz_localize(None).normalize()) & symbols.ne("") & symbols.ne("NIFTY 500")]
+    prices = prices.assign(Symbol=symbols.loc[prices.index] + ".NS")
+    prices = prices.assign(quote_time=quote_times).drop_duplicates("Symbol", keep="last").set_index("Symbol")
+    return Nifty500Quotes(
+        timestamp, prices[["previousClose", "lastPrice"]].apply(pd.to_numeric, errors="coerce"), prices["quote_time"],
+    )
+
+
+def get_nifty500_sectors():
+    listings = read_listings_csv(NIFTY500_CSV)[["Symbol", "Industry"]].dropna()
+    return {
+        f"{symbol.strip()}.NS": industry.strip()
+        for symbol, industry in listings.itertuples(index=False, name=None)
+        if symbol.strip() and industry.strip()
+    }
 
 
 def get_symbols(universe):
@@ -161,6 +209,63 @@ class MarketHistory:
     prices: dict[str, pd.DataFrame]
     nse_fallbacks: set[str]
     missing: dict[str, str]
+
+
+def nse_cash_session(date):
+    response = requests.get(NSE_CASH_ARCHIVE.format(date=date), headers={"User-Agent": USER_AGENT}, timeout=15)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    try:
+        data = pd.read_csv(
+            io.BytesIO(response.content), compression="zip",
+            usecols=["TradDt", "TckrSymb", "SctySrs", "ISIN", *NSE_CASH_COLUMNS],
+            dtype={"TckrSymb": str, "SctySrs": str},
+        )
+    except BadZipFile as exc:
+        raise ValueError(f"Invalid NSE cash archive for {date:%d %b %Y}.") from exc
+    data["Date"] = pd.to_datetime(data.pop("TradDt"), format="%Y-%m-%d")
+    data = data.loc[data["Date"].eq(date)].rename(columns=NSE_CASH_COLUMNS)
+    if data.empty:
+        raise ValueError(f"NSE cash archive has no rows for {date:%d %b %Y}.")
+    return data
+
+
+@lru_cache(maxsize=64)
+def _past_nse_cash_session(date):
+    return nse_cash_session(date)
+
+
+def nse_cash_history(series_by_symbol, cutoff):
+    # Five calendar weeks cover the signal bar and its twenty-session reference window.
+    newest = cutoff - pd.Timedelta(days=1)
+    prior_dates = pd.date_range(end=newest - pd.Timedelta(days=1), periods=34)
+
+    def fetch(date):
+        return nse_cash_session(date) if date == newest else _past_nse_cash_session(date)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        daily = [data for data in pool.map(fetch, [*prior_dates, newest]) if data is not None]
+    if not daily:
+        raise ValueError("No completed NSE cash archives were available.")
+
+    prices = pd.concat(daily, ignore_index=True)
+    prices["Symbol"] = prices["TckrSymb"].str.strip() + ".NS"
+    prices["Series"] = prices["SctySrs"].str.strip()
+    prices["Listed series"] = prices["Series"].eq(prices["Symbol"].map(series_by_symbol))
+    listed = prices.loc[prices["Listed series"]].sort_values("Date").drop_duplicates("Symbol", keep="last")
+    isin = prices["Symbol"].map(listed.set_index("Symbol")["ISIN"])
+    # NSE can move a stock between EQ and BE without changing the security.
+    same_security = prices["ISIN"].eq(isin)
+    equity_series = prices["Listed series"] | prices["Series"].isin(["EQ", "BE"])
+    prices = prices.loc[same_security & equity_series].dropna(subset=list(NSE_CASH_COLUMNS.values()))
+    prices = prices.sort_values(["Date", "Listed series"]).drop_duplicates(["Symbol", "Date"], keep="last")
+    histories = {
+        symbol: rows.set_index("Date")[list(NSE_CASH_COLUMNS.values())].sort_index()
+        for symbol, rows in prices.groupby("Symbol")
+    }
+    missing = {symbol: "No usable NSE cash archive rows." for symbol in series_by_symbol.keys() - histories.keys()}
+    return MarketHistory(histories, set(), missing)
 
 
 def download_history(series_by_symbol, *, years=1):

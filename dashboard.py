@@ -24,14 +24,19 @@ from hm_scanner import (
     compute_hm,
     compute_price_smas,
     download_history,
+    get_nifty500_quotes,
+    get_nifty500_sectors,
     get_symbol_directory,
     get_symbols,
+    nse_cash_history,
     reclaim_signals,
     scan_strategy,
     wilder_rsi,
 )
 
 from reclaim_backtest import HOLDING_PERIODS, WEEKLY_MODES, reclaim_backtest, reclaim_universe_backtest
+from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
+from zerodha_view import handle_zerodha_callback
 from stock_strategy import (
     RSI_PERIOD,
     SIGNAL_EXIT,
@@ -43,9 +48,14 @@ from stock_strategy import (
     completed_daily_cutoff,
     completed_daily_history,
     parse_nse_symbol,
+    sector_performance,
 )
 
+APP_NAME = "Market Desk"
+APP_SUBTITLE = "NSE watchlists, charts, and backtests"
+
 HOME = "Home"
+PORTFOLIO = "Portfolio"
 STOCK_STRATEGY = "Stock Strategy"
 STOCK_HISTORY_YEARS = 3
 PRICE_REFRESH_SECONDS = 300
@@ -80,6 +90,46 @@ def market_snapshot(universe):
     symbols = get_symbols(universe)
     market = download_history(symbols)
     return market, pd.Timestamp.now(tz="Asia/Kolkata")
+
+
+@st.cache_data(ttl=PRICE_REFRESH_SECONDS, max_entries=2, show_spinner=False)
+def watchlist_session_history(cutoff):
+    symbols = get_symbols("NIFTY500")
+    market = nse_cash_history(symbols, cutoff)
+    short = {symbol: symbols[symbol] for symbol, history in market.prices.items() if len(history) <= BREAKOUT_SESSIONS}
+    if not short:
+        return market
+
+    # The official files preserve share-count changes. Use adjusted reference history only
+    # where it overlaps the current exchange pricing basis.
+    try:
+        adjusted = download_history(short)
+    except (requests.RequestException, ValueError, KeyError):
+        return market
+
+    for symbol, vendor in adjusted.prices.items():
+        official = market.prices[symbol]
+        if symbol in adjusted.nse_fallbacks or not set(official.columns).issubset(vendor.columns):
+            continue
+        if vendor.index.tz is not None:
+            vendor = vendor.tz_convert("Asia/Kolkata").tz_localize(None)
+        vendor = vendor.loc[:, official.columns].dropna().sort_index()
+        overlap = official.index.intersection(vendor.index)
+        if overlap.empty or not ((vendor.loc[overlap, "Close"] - official.loc[overlap, "Close"]).abs() < 0.01).all():
+            continue
+        market.prices[symbol] = pd.concat([vendor.loc[vendor.index < official.index[0]], official])
+    return market
+
+
+@st.cache_data(ttl=PRICE_REFRESH_SECONDS, max_entries=2, show_spinner=False)
+def sector_quote_snapshot(quote_window):
+    # The five-minute window gives each scheduled refresh a new cache key.
+    return get_nifty500_quotes()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def nifty500_sectors():
+    return get_nifty500_sectors()
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -139,7 +189,7 @@ def chart_panel_heights():
 
 def stock_chart(
     history, interval, breakout_level=None, show_price_smas=False, stock_analysis=None, reclaim_strategy=None,
-    *, price_height=DEFAULT_PRICE_HEIGHT, rsi_height=DEFAULT_RSI_HEIGHT,
+    *, show_long_sma=False, price_height=DEFAULT_PRICE_HEIGHT, rsi_height=DEFAULT_RSI_HEIGHT,
 ):
     bars = history
     has_candles = set(CANDLE_COLUMNS).issubset(bars.columns)
@@ -173,12 +223,12 @@ def stock_chart(
         chart.add_trace(go.Scatter(
             x=bars.index, y=bars["Close"], name="Close", line=dict(color=UP_COLOR), showlegend=False,
         ), row=1, col=1)
-    if show_price_smas:
+    if show_price_smas or show_long_sma:
         fast, slow = compute_price_smas(history["Close"])
-        for sessions, values, color in (
-            (SMA_FAST_SESSIONS, fast, "#3478c4"),
-            (SMA_SLOW_SESSIONS, slow, "#b27516"),
-        ):
+        averages = [(SMA_SLOW_SESSIONS, slow, "#b27516")]
+        if show_price_smas:
+            averages.insert(0, (SMA_FAST_SESSIONS, fast, "#3478c4"))
+        for sessions, values, color in averages:
             if interval == "Weekly":
                 values = values.resample("W-FRI").last().reindex(bars.index)
             values = values.dropna()
@@ -438,12 +488,22 @@ def go_to(view, symbol=None):
 
 
 def home_view():
-    st.title("Hilega Milega Scanner")
-    with st.container(border=True):
+    heading, holding_link = st.columns([3, 2], vertical_alignment="center")
+    with heading:
+        st.title(APP_NAME)
+        st.caption(APP_SUBTITLE)
+    with holding_link:
+        st.button("Open Long-Term Holdings", on_click=go_to, args=(LONG_TERM_HOLDINGS,))
+    sectors = st.container(border=True)
+    stock, portfolio = st.columns(2)
+    with stock, st.container(border=True):
         st.subheader("Analyze one stock")
         st.write("Check an NSE symbol for live setups, model stop and exit levels, and past trades.")
         st.button("Open Stock Strategy", type="primary", on_click=go_to, args=(STOCK_STRATEGY,))
-
+    with portfolio, st.container(border=True):
+        st.subheader(PORTFOLIO)
+        st.write("Track holdings and log simulated swing trades.")
+        st.button("Open Portfolio", on_click=go_to, args=(PORTFOLIO,))
     st.subheader("Scan the market")
     for i, strategy in enumerate(STRATEGY_DESCRIPTIONS):
         if i % 2 == 0:
@@ -452,6 +512,182 @@ def home_view():
             st.markdown(f"#### {strategy}")
             st.caption(STRATEGY_DESCRIPTIONS[strategy])
             st.button(f"Open {strategy}", on_click=go_to, args=(strategy,))
+    with sectors:
+        sector_performance_view()
+
+
+@st.fragment(run_every=PRICE_REFRESH_SECONDS)
+def sector_performance_view():
+    st.markdown("#### Nifty 500 sector performance")
+    as_of = pd.Timestamp.now(tz="Asia/Kolkata")
+    cutoff = completed_daily_cutoff(as_of)
+    try:
+        with st.spinner("Loading Nifty 500 sector prices…"):
+            sectors = nifty500_sectors()
+            market = watchlist_session_history(cutoff)
+            quotes = None
+            if as_of.normalize() + pd.Timedelta(hours=9, minutes=15) <= as_of and as_of.hour < 16:
+                try:
+                    quotes = sector_quote_snapshot(as_of.floor("5min"))
+                except (requests.RequestException, ValueError, KeyError):
+                    st.caption("The quote feed is unavailable. Showing completed sessions.")
+            previous, session, summary, stocks = sector_performance(market, sectors, as_of, quotes=quotes)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.warning(f"Could not load sector performance. {exc}")
+        return
+
+    if summary.empty:
+        st.info("No sector moves are available until two sessions can be compared.")
+        return
+
+    total = len(market.prices) + len(market.missing)
+    if quotes is not None and session >= cutoff:
+        basis = f"{session:%d %b %Y} intraday vs {previous:%d %b %Y} close · NSE quote time {quotes.timestamp:%H:%M:%S} IST"
+    else:
+        basis = f"{session:%d %b %Y} close vs {previous:%d %b %Y} close"
+    st.caption(
+        f"{basis} · {summary['Stocks'].sum()}/{total} stocks compared · Equal weight per stock. "
+        "Refreshes every 5 minutes while Home is open. Prices may be delayed."
+    )
+    sector = sector_tiles(summary, sectors)
+    if sector is not None:
+        sector_stocks_view(stocks.loc[stocks["Sector"].eq(sector)], sector, session)
+
+
+def toggle_home_sector(sector):
+    current = st.session_state.get("home_sector")
+    st.session_state["home_sector"] = None if current == sector else sector
+
+
+def sector_tiles(summary, sectors):
+    st.html("""
+        <style>
+        .st-key-sector_tiles {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, 84px);
+            gap: 0.375rem;
+            justify-content: start;
+        }
+        .st-key-sector_tiles [class*="st-key-sector_tile_green_"] {
+            --sector-bg: #dcfce7; --sector-ink: #166534; --sector-border: #86c49c;
+        }
+        .st-key-sector_tiles [class*="st-key-sector_tile_red_"] {
+            --sector-bg: #fee2e2; --sector-ink: #991b1b; --sector-border: #e6a0a0;
+        }
+        .st-key-sector_tiles [class*="st-key-sector_tile_flat_"] {
+            --sector-bg: #f3f4f6; --sector-ink: #374151; --sector-border: #c2c8d0;
+        }
+        .st-key-sector_tiles [data-testid="stButton"] button {
+            width: 100%;
+            aspect-ratio: 1 / 1;
+            min-width: 0;
+            padding: 0.25rem;
+            border: 1px solid var(--sector-border);
+            border-radius: 0.4rem;
+            background: var(--sector-bg);
+            color: var(--sector-ink);
+        }
+        .st-key-sector_tiles [data-testid="stButton"] button:hover,
+        .st-key-sector_tiles [data-testid="stBaseButton-primary"] {
+            border-color: var(--sector-ink);
+            box-shadow: inset 0 0 0 1px var(--sector-ink);
+        }
+        .st-key-sector_tiles button:focus-visible {
+            outline: 2px solid var(--sector-ink);
+            outline-offset: 2px;
+        }
+        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] {
+            display: grid;
+            width: 100%;
+            min-width: 0;
+        }
+        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] p {
+            margin: 0;
+            color: inherit;
+            font-size: 0.69rem;
+            line-height: 1.12;
+            overflow-wrap: anywhere;
+        }
+        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] p + p {
+            margin: 0.25rem 0.2rem 0;
+            padding-top: 0.25rem;
+            border-top: 1px solid var(--sector-border);
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+        </style>
+    """)
+    names = sorted(set(sectors.values()) | set(summary["Sector"]))
+    tiles = summary.set_index("Sector").reindex(names).sort_values(
+        "Average move (%)", ascending=False, kind="stable", na_position="last",
+    )
+    selected = st.session_state.get("home_sector")
+    arrows = {"Green": "↑", "Red": "↓", "Flat": "→"}
+    with st.container(key="sector_tiles"):
+        for sector, direction, change in tiles[["Direction", "Average move (%)"]].itertuples(name=None):
+            tone = direction.lower() if pd.notna(change) else "flat"
+            move = f"{arrows[direction]} {change:+.2f}%" if pd.notna(change) else "—"
+            st.button(
+                f"**{sector}**\n\n{move}", key=f"sector_tile_{tone}_{sector}",
+                type="primary" if selected == sector else "secondary", width="stretch",
+                on_click=toggle_home_sector, args=(sector,),
+            )
+    return selected if selected in names else None
+
+
+def sector_stocks_view(stocks, sector, session):
+    st.markdown(f"##### {sector}")
+    stock_key = f"home_sector_stock_{sector}"
+    if stocks.empty:
+        st.info("No stocks in this sector have prices for both sessions.")
+    else:
+        stocks = stocks.sort_values(["Change", "Symbol"], ascending=[False, True]).copy()
+        stocks["Move"] = "Flat"
+        stocks.loc[stocks["Up"].eq(1), "Move"] = "Up"
+        stocks.loc[stocks["Down"].eq(1), "Move"] = "Down"
+        up, down = int(stocks["Up"].sum()), int(stocks["Down"].sum())
+        st.caption(f"{up} up · {down} down · {len(stocks) - up - down} flat. Click a stock to open its chart.")
+        colors = {"Up": "color: #15803d", "Down": "color: #dc2626"}
+        symbols = stocks["Symbol"].tolist()
+        table_key = f"home_sector_stocks_{sector}_{session:%Y%m%d}_{hash(tuple(symbols))}"
+        st.dataframe(
+            stocks[["Symbol", "Move", "Change"]].style.map(colors.get, subset=["Move"]),
+            width="stretch", height=min(270, 38 + 35 * len(stocks)), hide_index=True, row_height=35,
+            key=table_key, on_select=lambda: select_result(table_key, stock_key, symbols),
+            selection_mode="single-cell",
+            column_config={"Change": st.column_config.NumberColumn("Change (%)", format="%+.2f")},
+        )
+    if stock := st.session_state.get(stock_key):
+        selected_stock_chart(stock)
+
+
+def long_term_stock_chart(stock):
+    selected_stock_chart(stock, show_long_sma=True)
+
+
+def selected_stock_chart(stock, *, show_long_sma=False):
+    symbol = f"{stock}.NS"
+    try:
+        with st.spinner(f"Loading {stock} chart…"):
+            market, _ = stock_snapshot(symbol)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.warning(f"Could not load the chart for {stock}. {exc}")
+        return
+
+    history = market.prices.get(symbol)
+    if history is None or history.empty:
+        st.info(f"No price history was available for {stock}.")
+        return
+
+    source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
+    st.subheader(f"{stock} chart")
+    st.caption(f"Latest session {history.index[-1]:%d %b %Y} · {source}")
+    interval = st.radio("Chart interval", ["Daily", "Weekly"], horizontal=True, key="selected_stock_chart_interval")
+    price_height, rsi_height = chart_panel_heights()
+    chart = stock_chart(
+        history, interval, show_long_sma=show_long_sma, price_height=price_height, rsi_height=rsi_height,
+    )
+    st.plotly_chart(chart, width="stretch", config=PRICE_CHART_CONFIG, key=f"selected_stock_chart_{symbol}_{interval}")
 
 
 def stock_strategy_view():
@@ -806,8 +1042,9 @@ def reclaim_universe_view(strategy):
 
 def main():
     st.set_page_config(
-        page_title="Hilega Milega Scanner", layout="wide", initial_sidebar_state="collapsed", run_every=None,
+        page_title=APP_NAME, layout="wide", initial_sidebar_state="collapsed", run_every=None,
     )
+    handle_zerodha_callback(PORTFOLIO)
     # Keep Streamlit's keyboard-accessible sidebar controls and give them a menu icon.
     st.html("""
         <style>
@@ -835,7 +1072,7 @@ def main():
     with st.sidebar:
         st.subheader("Explore")
         strategy = st.radio(
-            "Page or strategy", [HOME, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS],
+            "Page or strategy", [HOME, PORTFOLIO, LONG_TERM_HOLDINGS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS],
             key="active_strategy", label_visibility="collapsed",
         )
         st.toggle(
@@ -845,6 +1082,12 @@ def main():
 
     if strategy == HOME:
         home_view()
+        return
+    if strategy == PORTFOLIO:
+        portfolio_view(long_term_stock_chart)
+        return
+    if strategy == LONG_TERM_HOLDINGS:
+        portfolio_view(long_term_stock_chart, holdings_only=True)
         return
     if strategy == STOCK_STRATEGY:
         stock_strategy_view()
@@ -866,7 +1109,7 @@ def main():
 def market_scan_view(strategy):
     heading, actions = st.columns([4, 1], vertical_alignment="center")
     with heading:
-        st.title("Hilega Milega Scanner")
+        st.title(APP_NAME)
     with actions:
         if st.button("Refresh prices", width="stretch"):
             market_snapshot.clear()

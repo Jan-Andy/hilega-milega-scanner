@@ -9,6 +9,9 @@ HOLDING_PERIODS = (5, 10, 20)
 NO_WEEKLY_FILTER = "No weekly filter"
 WEEKLY_REQUIRED = "Weekly confirmation required"
 WEEKLY_MODES = (NO_WEEKLY_FILTER, WEEKLY_REQUIRED)
+PAPER_TEST_HOLDING_SESSIONS = 5
+PAPER_TEST_STOP_ATR = 1.5
+PAPER_TEST_TARGET_R = 0.25
 TRADE_COLUMNS = [
     "Weekly filter", "Max sessions", "Signal date", "Weekly status", "Entry date",
     "Exit date", "Held sessions", "Entry", "Exit", "Stop", "Target", "Exit reason",
