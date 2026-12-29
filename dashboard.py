@@ -2,7 +2,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import yfinance as yf
 from plotly.subplots import make_subplots
+from yfinance.exceptions import YFException
 
 from hm_scanner import (
     BREAKOUT,
@@ -36,6 +38,7 @@ from hm_scanner import (
 
 from reclaim_backtest import HOLDING_PERIODS, WEEKLY_MODES, reclaim_backtest, reclaim_universe_backtest
 from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
+from research_brief import ai_stock_brief_view, holding_stock_brief_data
 from zerodha_view import handle_zerodha_callback
 from stock_strategy import (
     RSI_PERIOD,
@@ -665,6 +668,39 @@ def long_term_stock_chart(stock):
     selected_stock_chart(stock, show_long_sma=True)
 
 
+@st.cache_data(ttl=PRICE_REFRESH_SECONDS, max_entries=32, show_spinner=False)
+def _holding_chart_history(stock, exchange):
+    if exchange == "BSE":
+        history = yf.Ticker(f"{stock}.BO").history(period="1y", auto_adjust=False, timeout=8)
+        return history, "Yahoo Finance · BSE"
+    if exchange == "NSE" and stock.endswith("-GB"):
+        symbol = f"{stock.removesuffix('-GB')}.NS"
+        cutoff = completed_daily_cutoff(pd.Timestamp.now(tz="Asia/Kolkata"))
+        market = nse_cash_history({symbol: "GB"}, cutoff)
+        return market.prices.get(symbol), "NSE cash archives"
+    if exchange == "NSE":
+        symbol = f"{stock}.NS"
+        market, _ = stock_snapshot(symbol)
+        source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance · NSE"
+        return market.prices.get(symbol), source
+    return None, exchange
+
+
+def zerodha_holding_chart(stock, exchange):
+    label = f"{stock} · {exchange}"
+    try:
+        with st.spinner(f"Loading {label} chart…"):
+            history, source = _holding_chart_history(stock, exchange)
+    except (requests.RequestException, YFException, ValueError, KeyError, OSError):
+        st.warning(f"Could not load price history for {label}. Try again later.")
+        return
+    if history is None or history.empty:
+        st.info(f"No price history was available for {label}.")
+        return
+    _render_selected_stock_chart(label, f"zerodha_{exchange}_{stock}", history, source, show_long_sma=True)
+    ai_stock_brief_view(holding_stock_brief_data(stock, exchange, history), chart_only=True)
+
+
 def selected_stock_chart(stock, *, show_long_sma=False):
     symbol = f"{stock}.NS"
     try:
@@ -680,6 +716,10 @@ def selected_stock_chart(stock, *, show_long_sma=False):
         return
 
     source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
+    _render_selected_stock_chart(stock, symbol, history, source, show_long_sma=show_long_sma)
+
+
+def _render_selected_stock_chart(stock, symbol, history, source, *, show_long_sma=False):
     st.subheader(f"{stock} chart")
     st.caption(f"Latest session {history.index[-1]:%d %b %Y} · {source}")
     interval = st.radio("Chart interval", ["Daily", "Weekly"], horizontal=True, key="selected_stock_chart_interval")
@@ -1084,7 +1124,7 @@ def main():
         home_view()
         return
     if strategy == PORTFOLIO:
-        portfolio_view(long_term_stock_chart)
+        portfolio_view(long_term_stock_chart, broker_chart_view=zerodha_holding_chart)
         return
     if strategy == LONG_TERM_HOLDINGS:
         portfolio_view(long_term_stock_chart, holdings_only=True)

@@ -29,7 +29,7 @@ from zerodha_view import ZERODHA_HOLDINGS, zerodha_holdings_view
 LONG_TERM_HOLDINGS = "Long-Term Holdings"
 
 
-def portfolio_view(chart_view, *, holdings_only=False):
+def portfolio_view(chart_view, *, holdings_only=False, broker_chart_view=None):
     st.title(LONG_TERM_HOLDINGS if holdings_only else "Portfolio")
     st.caption(
         "Record your shares or fund units and their average cost."
@@ -53,7 +53,7 @@ def portfolio_view(chart_view, *, holdings_only=False):
                 swing_paper_trades_view(store)
         if zerodha.open:
             with zerodha:
-                zerodha_holdings_view(store)
+                zerodha_holdings_view(store, broker_chart_view)
     except (OSError, sqlite3.Error) as exc:
         st.error(f"Could not access the local portfolio. {exc}")
 

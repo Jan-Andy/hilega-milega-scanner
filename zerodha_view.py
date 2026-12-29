@@ -15,6 +15,7 @@ from requests import RequestException
 
 from holdings_valuation import MARKET_TZ, load_holding_quotes, value_holdings
 from integration_settings import zerodha_settings
+from research_brief import ai_portfolio_review_view
 
 ZERODHA_HOLDINGS = "Zerodha Holdings"
 _SESSION_KEY = "zerodha_session"
@@ -123,7 +124,7 @@ def _read_holdings(kite):
     return sorted(rows, key=lambda row: (row["tradingsymbol"], row["exchange"]))
 
 
-def zerodha_holdings_view(store):
+def zerodha_holdings_view(store, chart_view):
     st.subheader(ZERODHA_HOLDINGS)
     st.caption("Import quantities and average buy prices from Kite. Market Desk refreshes the valuation separately.")
     notice = st.session_state.pop(_NOTICE_KEY, None)
@@ -178,7 +179,7 @@ def zerodha_holdings_view(store):
     if not rows:
         st.info("Kite returned no holdings at the time of this import.")
         return
-    _holdings_valuation_view(rows)
+    _holdings_valuation_view(rows, chart_view, (settings.client_id, synced_at))
     with st.expander("Kite figures at import"):
         st.dataframe(
             pd.DataFrame(rows, columns=list(_HOLDING_COLUMNS)).rename(columns=_HOLDING_COLUMNS),
@@ -198,7 +199,7 @@ def _market_price_snapshot(instruments):
 
 
 @st.fragment(run_every="30m")
-def _holdings_valuation_view(rows):
+def _holdings_valuation_view(rows, chart_view=None, snapshot=None):
     refresh_col, status_col = st.columns([1, 3], vertical_alignment="center")
     instruments = tuple(sorted({(row["exchange"], row["tradingsymbol"], row["isin"]) for row in rows}))
     if refresh_col.button("Refresh prices now"):
@@ -241,8 +242,11 @@ def _holdings_valuation_view(rows):
         "Stale": "background-color: #fef3c7; color: #92400e",
         "Missing": "background-color: #fee2e2; color: #991b1b",
     }
-    st.dataframe(
+    if chart_view is not None:
+        st.caption("Click a cell in a holding’s row to open its chart and AI Stock Brief.")
+    selection = st.dataframe(
         valued.style.map(colors.get, subset=["Price status"]), hide_index=True, width="stretch",
+        key=f"zerodha_valued_holdings_{hash(instruments)}", on_select="rerun", selection_mode="single-cell",
         column_config={
             column: st.column_config.NumberColumn(format="%.2f")
             for column in valued.columns if column.endswith("(₹)")
@@ -252,3 +256,10 @@ def _holdings_valuation_view(rows):
         "Estimates include T1 shares awaiting settlement. Yahoo Finance times are 5-minute bar timestamps. "
         "Stale means older than the 45-minute freshness window for the normal weekday market session."
     )
+    if snapshot is not None:
+        ai_portfolio_review_view(valued, checked_at, snapshot)
+    if chart_view is not None and selection.selection.cells:
+        row, _ = selection.selection.cells[0]
+        if 0 <= row < len(valued):
+            holding = valued.iloc[row]
+            chart_view(holding["Symbol"], holding["Exchange"])
