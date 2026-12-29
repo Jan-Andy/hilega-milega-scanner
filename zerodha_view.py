@@ -16,6 +16,7 @@ from requests import RequestException
 from holdings_valuation import MARKET_TZ, load_holding_quotes, value_holdings
 from integration_settings import zerodha_settings
 from research_brief import ai_portfolio_review_view
+from strategy_display import signed_summary, strategy_dataframe
 
 ZERODHA_HOLDINGS = "Zerodha Holdings"
 _SESSION_KEY = "zerodha_session"
@@ -233,19 +234,18 @@ def _holdings_valuation_view(rows, chart_view=None, snapshot=None):
         covered = int(figures.notna().sum())
         if covered < len(valued):
             label += f" ({covered}/{len(valued)} holdings)"
-        column.metric(label, f"₹{figures.sum():,.2f}" if covered else "—")
+        if column is pnl_col and covered:
+            with column:
+                signed_summary(label, figures.sum())
+        else:
+            column.metric(label, f"₹{figures.sum():,.2f}" if covered else "—")
     if valued["Average buy price (₹)"].le(0).any():
         st.caption("Estimated P/L excludes holdings without a positive average buy price.")
 
-    colors = {
-        "Current": "background-color: #dcfce7; color: #166534",
-        "Stale": "background-color: #fef3c7; color: #92400e",
-        "Missing": "background-color: #fee2e2; color: #991b1b",
-    }
     if chart_view is not None:
         st.caption("Click a cell in a holding’s row to open its chart and AI Stock Brief.")
-    selection = st.dataframe(
-        valued.style.map(colors.get, subset=["Price status"]), hide_index=True, width="stretch",
+    selection = strategy_dataframe(
+        valued, hide_index=True, width="stretch",
         key=f"zerodha_valued_holdings_{hash(instruments)}", on_select="rerun", selection_mode="single-cell",
         column_config={
             column: st.column_config.NumberColumn(format="%.2f")

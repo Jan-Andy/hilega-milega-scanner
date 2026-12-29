@@ -1,4 +1,5 @@
 from math import isfinite
+from urllib.parse import quote
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -12,6 +13,7 @@ from chart_pattern_paper import WEEKLY_PAPER_TEST
 from chart_pattern_view import (
     CHART_PATTERNS, chart_pattern_view, weekly_paper_test_guide, weekly_pattern_sweep_view, weekly_pattern_watchlist_view,
 )
+from home_shortlist import NEWS_DAYS, latest_setup_price, rank_home_setups, recent_company_news
 from hm_scanner import (
     BREAKOUT,
     BREAKOUT_SESSIONS,
@@ -83,6 +85,7 @@ from market_overview_backtest import (
 )
 from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
 from research_brief import ai_stock_brief_view, holding_stock_brief_data
+from strategy_display import signed_summary, strategy_badge, strategy_dataframe
 from zerodha_view import handle_zerodha_callback
 from stock_strategy import (
     RSI_PERIOD,
@@ -481,8 +484,8 @@ def strategy_view(strategy, market, updated_at):
     else:
         st.caption("Click a symbol to open its chart.")
         table_key = f"results_{strategy}_{updated_at.value}"
-        st.dataframe(
-            results,
+        strategy_dataframe(
+            results, default_signal="Bullish trend" if strategy == WEEKLY_TREND else "Buy",
             width="stretch",
             height=min(360, 38 + 35 * len(results)),
             hide_index=True,
@@ -564,75 +567,184 @@ def go_to(view, symbol=None):
     st.session_state["active_strategy"] = view
 
 
-def home_view():
-    heading, holding_link = st.columns([3, 2], vertical_alignment="center")
-    with heading:
-        st.title(APP_NAME)
-        st.caption(APP_SUBTITLE)
-    with holding_link:
-        st.button("Open Long-Term Holdings", on_click=go_to, args=(LONG_TERM_HOLDINGS,))
-    sectors = st.container(border=True)
-    stock, portfolio, sweep, guide = st.columns(4)
-    with stock, st.container(border=True):
-        st.subheader("Analyze one stock")
-        st.write("Check an NSE symbol for live setups, model stop and exit levels, and past trades.")
-        st.button("Open Stock Strategy", type="primary", on_click=go_to, args=(STOCK_STRATEGY,))
-    with portfolio, st.container(border=True):
-        st.subheader(PORTFOLIO)
-        st.write("Track holdings and log simulated swing trades.")
-        st.button("Open Portfolio", on_click=go_to, args=(PORTFOLIO,))
-    with sweep, st.container(border=True):
-        st.subheader(RSI_SWEEP)
-        st.write("Compare stop and target settings across the Nifty 500.")
-        st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
-    with guide, st.container(border=True):
-        st.subheader(STRATEGY_GUIDE)
-        st.write("Choose a scanner or backtest for the setup you want to study.")
-        st.button("Open Strategy Guide", on_click=go_to, args=(STRATEGY_GUIDE,))
-
-    listings = st.container()
-    st.subheader("Scan the market")
-    all_strategies_view()
-    top_setups_backtest_view()
-    st.button(f"Open {WEEKLY_SWING}", on_click=go_to, args=(WEEKLY_SWING,))
-    st.button(f"Open {CHART_PATTERNS}", on_click=go_to, args=(CHART_PATTERNS,))
-    with st.container(border=True):
-        st.markdown(f"#### {MORNING_WATCHLIST}")
-        st.caption("See up to five bullish and five bearish Nifty 500 setups from the last completed session.")
-        st.button("Open Morning Watchlist", on_click=go_to, args=(MORNING_WATCHLIST,))
-    with st.container(border=True):
-        st.markdown(f"#### {PAPER_TEST}")
-        st.caption("Find the latest Nifty 500 crossovers for the 5-session setup and see their paper entry and exit levels.")
-        st.button(f"Open {PAPER_TEST}", on_click=go_to, args=(PAPER_TEST,))
-    for i, strategy in enumerate(STRATEGY_DESCRIPTIONS):
-        if i % 2 == 0:
-            columns = st.columns(2)
-        with columns[i % 2], st.container(border=True):
-            st.markdown(f"#### {strategy}")
-            st.caption(STRATEGY_DESCRIPTIONS[strategy])
-            st.button(f"Open {strategy}", on_click=go_to, args=(strategy,))
-    with sectors:
-        sector_performance_view()
-    with listings:
-        listing_calendar_view()
+@st.cache_data(ttl=PRICE_REFRESH_SECONDS, max_entries=2, show_spinner=False)
+def home_market_scan(as_of, _market):
+    overview = scan_market_overview(
+        _market, as_of, STRATEGY_DESCRIPTIONS, use_exchange_fallback=True, include_histories=True,
+    )
+    candidates = rank_home_setups(overview, as_of)
+    overview.histories.clear()
+    return overview, candidates
 
 
-def all_strategies_view():
-    with st.container(border=True):
-        if st.button("Scan All Strategies", type="primary"):
-            try:
-                with st.spinner("Scanning Nifty 500 strategies…"):
-                    market, as_of = market_snapshot("NIFTY500")
-                    result = scan_market_overview(market, as_of, STRATEGY_DESCRIPTIONS, use_exchange_fallback=True)
-            except (requests.RequestException, ValueError, KeyError):
-                st.warning("The scan could not load usable market data. Try again shortly.")
+@st.cache_data(ttl=900, max_entries=20, show_spinner=False)
+def home_stock_news(symbol, company):
+    return recent_company_news(f"{symbol}.NS", company, pd.Timestamp.now(tz="Asia/Kolkata"))
+
+
+def _refresh_all_strategies():
+    st.session_state["show_home_strategy_matches"] = True
+    market_snapshot.clear("NIFTY500")
+    home_stock_news.clear()
+    sector_quote_snapshot.clear()
+
+
+def home_trade_setups():
+    st.subheader("Top 2 trade setups")
+    try:
+        with st.spinner("Ranking the latest completed Nifty 500 signals…"):
+            market, as_of = market_snapshot("NIFTY500")
+            overview, candidates = home_market_scan(as_of, market)
+    except (requests.RequestException, YFException, OSError, ValueError, KeyError):
+        st.warning("The latest Nifty 500 scan is unavailable. Use **Scan All Strategies** to retry.")
+        return None, None
+    if overview.session is None or not candidates:
+        st.info("No unambiguous Buy or Sell setups qualified on the latest completed session.")
+        return overview, as_of
+
+    st.caption(
+        f"Signal close {overview.session:%d %b %Y} · {overview.covered}/{overview.total} Nifty 500 stocks · "
+        "Ranked by agreement across signal families, then daily relative volume."
+    )
+    checked_at = pd.Timestamp.now(tz="Asia/Kolkata")
+    quotes = None
+    if (checked_at.date() > overview.session.date()
+            and checked_at >= checked_at.normalize() + pd.Timedelta(hours=9, minutes=15)):
+        try:
+            quotes = sector_quote_snapshot(checked_at.floor("5min"))
+        except (requests.RequestException, OSError, ValueError, KeyError):
+            st.caption("NSE quotes are unavailable. Prices use the latest completed close.")
+
+    directory = stock_directory()
+    for box, candidate in zip(st.columns(len(candidates)), candidates):
+        with box, st.container(border=True):
+            action = ":green[Buy setup]" if candidate.side == "Buy" else ":red[Sell setup]"
+            st.markdown(f"#### {candidate.symbol} · {action}")
+            company = directory.get(candidate.symbol, "")
+            if company:
+                st.caption(company)
+            reading = latest_setup_price(candidate, overview.session, checked_at, quotes)
+            metrics = st.columns(3)
+            metrics[0].metric("Latest price", f"₹{reading.price:,.2f}")
+            metrics[1].metric("Signal families", candidate.families)
+            metrics[2].metric(
+                "Relative volume", f"{candidate.relative_volume:.2f}×" if candidate.relative_volume is not None else "—",
+            )
+            source = (
+                f"NSE quote · {reading.timestamp:%d %b %H:%M:%S} IST"
+                if reading.is_quote else f"Completed close · {reading.timestamp:%d %b %Y}"
+            )
+            st.caption(f"{source} · Signal close ₹{candidate.close:,.2f}")
+            st.caption(" · ".join(candidate.matches))
+            if candidate.plan is None:
+                st.caption("Planned entry and exit levels are unavailable for this price history.")
             else:
-                st.session_state["market_overview"] = (result, as_of)
+                plan = candidate.plan
+                st.markdown(f"**Planned {candidate.side.lower()} entry range** · ₹{plan.entry_low:,.2f}–₹{plan.entry_high:,.2f}")
+                stop, target = st.columns(2)
+                stop.metric("Stop loss", f"₹{plan.stop:,.2f}")
+                target.metric("Target", f"₹{plan.target:,.2f}")
+                st.caption(f"Reference {plan.reference} · ₹{plan.reference_price:,.2f}")
+                strategy_badge(reading.status)
+            st.button(
+                f"Open {candidate.symbol} chart", key=f"home_pick_chart_{candidate.symbol}", on_click=go_to,
+                args=(STOCK_STRATEGY, candidate.symbol),
+            )
+            st.markdown(f"##### Company news · last {NEWS_DAYS} days")
+            news = home_stock_news(candidate.symbol, company)
+            if news.unavailable:
+                st.caption("Feed unavailable · " + ", ".join(news.unavailable))
+            if not news.headlines and not news.filings:
+                st.caption("No recent matching headlines or filings from the available feeds.")
+                url = f"https://finance.yahoo.com/quote/{quote(candidate.symbol + '.NS', safe='')}/news/"
+                st.link_button("Check company news", url)
+            for article in (*news.headlines, *news.filings):
+                published = article.published.tz_convert("Asia/Kolkata")
+                st.link_button(article.title, article.url, width="stretch")
+                st.caption(f"{article.publisher} · {published:%d %b %H:%M} IST")
+                strategy_badge(article.cue)
+    st.caption(
+        "Plans use completed-session prices and daily ATR 14. The entry range extends 0.5 ATR from the reference, "
+        "the stop is 1 ATR on the opposite side, and the target is 2R from the far edge of the entry range. "
+        "R is the distance from that edge to the stop. Status compares the displayed price with the plan. "
+        "NSE quotes can be delayed."
+    )
+    return overview, as_of
 
-        snapshot = st.session_state.get("market_overview")
-        if snapshot is None:
+
+def home_view():
+    st.html("""
+        <style>
+        .st-key-market_desk_home h1 { font-size: 1.95rem; line-height: 1.2; }
+        .st-key-market_desk_home h2 { font-size: 1.40rem; line-height: 1.25; }
+        .st-key-market_desk_home h3 { font-size: 1.18rem; line-height: 1.25; }
+        .st-key-market_desk_home h4 { font-size: 1.05rem; line-height: 1.3; }
+        .st-key-market_desk_home h5 { font-size: 0.94rem; line-height: 1.35; }
+        .st-key-market_desk_home [data-testid="stMarkdown"] p { font-size: 0.92rem; line-height: 1.4; }
+        .st-key-market_desk_home [data-testid="stCaptionContainer"] p { font-size: 0.81rem; }
+        .st-key-market_desk_home [data-testid="stMetricValue"] { font-size: 1.25rem; line-height: 1.25; }
+        </style>
+    """)
+    with st.container(key="market_desk_home"):
+        heading, holding_link = st.columns([3, 2], vertical_alignment="center")
+        with heading:
+            st.title(APP_NAME)
+            st.caption(APP_SUBTITLE)
+        with holding_link:
+            st.button("Open Long-Term Holdings", on_click=go_to, args=(LONG_TERM_HOLDINGS,))
+        overview, as_of = home_trade_setups()
+        sectors = st.container(border=True)
+        stock, portfolio, sweep, guide = st.columns(4)
+        with stock, st.container(border=True):
+            st.subheader("Analyze one stock")
+            st.write("Check an NSE symbol for live setups, model stop and exit levels, and past trades.")
+            st.button("Open Stock Strategy", type="primary", on_click=go_to, args=(STOCK_STRATEGY,))
+        with portfolio, st.container(border=True):
+            st.subheader(PORTFOLIO)
+            st.write("Track holdings and log simulated swing trades.")
+            st.button("Open Portfolio", on_click=go_to, args=(PORTFOLIO,))
+        with sweep, st.container(border=True):
+            st.subheader(RSI_SWEEP)
+            st.write("Compare stop and target settings across the Nifty 500.")
+            st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
+        with guide, st.container(border=True):
+            st.subheader(STRATEGY_GUIDE)
+            st.write("Choose a scanner or backtest for the setup you want to study.")
+            st.button("Open Strategy Guide", on_click=go_to, args=(STRATEGY_GUIDE,))
+
+        listings = st.container()
+        st.subheader("Scan the market")
+        all_strategies_view(overview, as_of)
+        top_setups_backtest_view()
+        st.button(f"Open {WEEKLY_SWING}", on_click=go_to, args=(WEEKLY_SWING,))
+        st.button(f"Open {CHART_PATTERNS}", on_click=go_to, args=(CHART_PATTERNS,))
+        with st.container(border=True):
+            st.markdown(f"#### {MORNING_WATCHLIST}")
+            st.caption("See up to five bullish and five bearish Nifty 500 setups from the last completed session.")
+            st.button("Open Morning Watchlist", on_click=go_to, args=(MORNING_WATCHLIST,))
+        with st.container(border=True):
+            st.markdown(f"#### {PAPER_TEST}")
+            st.caption("Find the latest Nifty 500 crossovers for the 5-session setup and see their paper entry and exit levels.")
+            st.button(f"Open {PAPER_TEST}", on_click=go_to, args=(PAPER_TEST,))
+        for i, strategy in enumerate(STRATEGY_DESCRIPTIONS):
+            if i % 2 == 0:
+                columns = st.columns(2)
+            with columns[i % 2], st.container(border=True):
+                st.markdown(f"#### {strategy}")
+                st.caption(STRATEGY_DESCRIPTIONS[strategy])
+                st.button(f"Open {strategy}", on_click=go_to, args=(strategy,))
+        with sectors:
+            sector_performance_view()
+        with listings:
+            listing_calendar_view()
+        enable_live_price_timer()
+
+
+def all_strategies_view(result, as_of):
+    with st.container(border=True):
+        st.button("Scan All Strategies", type="primary", on_click=_refresh_all_strategies)
+        if result is None or not st.session_state.get("show_home_strategy_matches"):
             return
-        result, as_of = snapshot
         if result.session is None:
             st.info("No completed price bars were available for the Nifty 500.")
             return
@@ -665,7 +777,7 @@ def all_strategies_view():
                 if ranked.empty:
                     st.info("No qualifying setups on this session.")
                 else:
-                    st.dataframe(
+                    strategy_dataframe(
                         ranked, hide_index=True, width="stretch",
                         column_config={
                             "Close (₹)": st.column_config.NumberColumn(
@@ -691,7 +803,7 @@ def all_strategies_view():
                 if matches.empty:
                     st.caption("No matches on this session.")
                 else:
-                    st.dataframe(matches, hide_index=True, width="stretch")
+                    strategy_dataframe(matches, hide_index=True, width="stretch")
 
 
 def top_setups_backtest_view():
@@ -812,18 +924,18 @@ def top_setups_backtest_view():
             if not result.winners.empty:
                 st.markdown("##### Highest win rate among profitable settings")
                 st.caption("Ties are ranked by higher net P/L, then more closed trades.")
-                st.dataframe(result.winners, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+                strategy_dataframe(result.winners, hide_index=True, width="stretch", placeholder="—", column_config=columns)
                 if st.checkbox("Show all profitable settings", key="top_setups_all_profitable"):
-                    st.dataframe(result.profitable, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+                    strategy_dataframe(result.profitable, hide_index=True, width="stretch", placeholder="—", column_config=columns)
         else:
             st.caption(f"{settings.holding_sessions} sessions max · {settings.stop_atr:g} × ATR / {settings.target_r:g}R")
-            st.dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+            strategy_dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
             st.markdown("##### Cost sensitivity")
             st.caption(
                 "These costs are applied to the same closed trades on entry and exit. A dash for break-even means "
                 "there were no closed trades or the side lost money before fees."
             )
-            st.dataframe(
+            strategy_dataframe(
                 top_setup_cost_sensitivity(result.trades), hide_index=True, width="stretch", placeholder="—",
                 column_config={
                     "Side": columns["Side"],
@@ -840,7 +952,7 @@ def top_setups_backtest_view():
                 },
             )
             if not result.trades.empty and st.checkbox("Show closed trade log", key="top_setups_trade_log"):
-                st.dataframe(
+                strategy_dataframe(
                     result.trades, hide_index=True, width="stretch",
                     column_config={
                         "Side": columns["Side"],
@@ -927,10 +1039,11 @@ def weekly_swing_view():
     win_rate = validation["Win rate (%)"]
     closed.metric("Closed trades", int(validation["Closed trades"]))
     win.metric("Win rate", f"{win_rate:.2f}%" if pd.notna(win_rate) else "—")
-    pnl.metric(
-        "Net P/L after costs", f"₹{validation['Net P/L (₹)']:,.2f}",
-        help="Realized P/L from validation trades that hit a stop or target, with entry and exit costs deducted.",
-    )
+    with pnl:
+        signed_summary(
+            "Net P/L after costs", validation["Net P/L (₹)"],
+            help="Realized P/L from validation trades that hit a stop or target, with entry and exit costs deducted.",
+        )
 
     st.subheader("Training and validation")
     st.caption(
@@ -955,7 +1068,7 @@ def weekly_swing_view():
             format="%.2f", help="Realized P/L plus the estimated P/L of known open positions.",
         ),
     }
-    st.dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
+    strategy_dataframe(result.summary, hide_index=True, width="stretch", placeholder="—", column_config=columns)
     st.caption(
         "Unfilled entries and trades with missing exit bars are excluded from win rate and realized P/L. "
         "Open positions are marked separately at the period-end close. Positions do not carry from training into validation."
@@ -963,7 +1076,7 @@ def weekly_swing_view():
     if result.coverage.archive_fills:
         st.caption(f"Filled {result.coverage.archive_fills} missing price bars from the NSE archive.")
     if not result.trades.empty and st.checkbox("Show weekly closed trade log"):
-        st.dataframe(
+        strategy_dataframe(
             result.trades.drop(columns="Side"), hide_index=True, width="stretch",
             column_config={
                 **{name: st.column_config.DateColumn(format="DD MMM YYYY") for name in ("Signal session", "Entry session", "Exit session")},
@@ -1172,11 +1285,10 @@ def sector_stocks_view(stocks, sector, session):
         stocks.loc[stocks["Down"].eq(1), "Move"] = "Down"
         up, down = int(stocks["Up"].sum()), int(stocks["Down"].sum())
         st.caption(f"{up} up · {down} down · {len(stocks) - up - down} flat. Click a stock to open its chart.")
-        colors = {"Up": "color: #15803d", "Down": "color: #dc2626"}
         symbols = stocks["Symbol"].tolist()
         table_key = f"home_sector_stocks_{sector}_{session:%Y%m%d}_{hash(tuple(symbols))}"
-        st.dataframe(
-            stocks[["Symbol", "Move", "Change"]].style.map(colors.get, subset=["Move"]),
+        strategy_dataframe(
+            stocks[["Symbol", "Move", "Change"]],
             width="stretch", height=min(270, 38 + 35 * len(stocks)), hide_index=True, row_height=35,
             key=table_key, on_select=lambda: select_result(table_key, stock_key, symbols),
             selection_mode="single-cell",
@@ -1417,7 +1529,9 @@ def show_stock_strategy_tab(lookup, view, *, rsi_range=RSI_CROSSOVER_RANGE):
 
 def stock_signals_view(symbol, history, analysis):
     status, price = st.columns(2)
-    status.metric("Latest model signal", analysis.signal)
+    with status:
+        st.caption("Latest model signal")
+        strategy_badge(analysis.signal)
     price.metric("Session close", f"₹{history['Close'].iloc[-1]:,.2f}")
     st.write(analysis.reason)
 
@@ -1440,7 +1554,7 @@ def stock_signals_view(symbol, history, analysis):
     if analysis.events.empty:
         st.caption("No signals fired in the available history.")
     else:
-        st.dataframe(
+        strategy_dataframe(
             analysis.events.iloc[::-1].head(30), width="stretch", hide_index=True,
             column_config={
                 "Session": st.column_config.DateColumn("Session", format="DD MMM YYYY"),
@@ -1515,8 +1629,8 @@ def paper_test_scanner_view():
     st.subheader(f"Latest signals · {len(result.signals)}")
     st.caption("Before the next open is available, prices use the signal close as an estimate. "
                "Refresh after the next open to update the paper entry, stop, and target using the published opening price.")
-    st.dataframe(
-        result.signals, width="stretch", hide_index=True,
+    strategy_dataframe(
+        result.signals, default_signal="Buy", width="stretch", hide_index=True,
         column_config={
             "Entry session": st.column_config.DateColumn(format="DD MMM YYYY"),
             **{
@@ -1582,16 +1696,6 @@ For a **₹100** breakout level and **₹4 ATR**, the buy range is **₹100–�
     st.caption("Click a stock in either watchlist to open its chart below that list.")
     chart_key = "morning_watchlist_chart_stock"
     selected = st.session_state.get(chart_key)
-    amber = "background-color: #fef3c7; color: #92400e"
-    neutral = "background-color: #f3f4f6; color: #374151"
-    colors = {
-        "Inside buy range": "background-color: #dcfce7; color: #166534",
-        "Inside sell range": "background-color: #dbeafe; color: #1e40af",
-        "Past buy range": amber,
-        "Past sell range": amber,
-        "Target reached": "background-color: #ccfbf1; color: #115e59",
-        "Invalidation reached": "background-color: #fee2e2; color: #991b1b",
-    }
     for side, level, range_label, target_label, ranked in (
         ("Bullish", "Breakout level (₹)", "Possible buy range", "Upside exit target (₹)", result.bullish),
         ("Bearish", "Breakdown level (₹)", "Possible sell range", "Downside exit target (₹)", result.bearish),
@@ -1605,8 +1709,8 @@ For a **₹100** breakout level and **₹4 ATR**, the buy range is **₹100–�
         # Reset the other table's cell selection when the chart switches sides.
         inactive = selected is not None and selected not in symbols
         table_key = f"morning_watchlist_{side}_{result.session:%Y%m%d}_{hash(tuple(symbols))}_{inactive}"
-        st.dataframe(
-            ranked.style.map(lambda status: colors.get(status, neutral), subset=["Range status"]),
+        strategy_dataframe(
+            ranked,
             width="stretch", hide_index=True, key=table_key, selection_mode="single-cell",
             on_select=lambda table_key=table_key, symbols=symbols: select_result(table_key, chart_key, symbols),
             column_order=[
@@ -1649,7 +1753,9 @@ def stock_rsi_crossover_view(symbol, history, lower, upper):
     readings = stock_rsi_crossovers(history["Close"], lower, upper)
     latest = readings.iloc[-1]
     direction, rsi_metric, ema_metric, wma_metric = st.columns(4)
-    direction.metric("Latest bar crossover", latest["Crossover"])
+    with direction:
+        st.caption("Latest bar crossover")
+        strategy_badge(latest["Crossover"])
     for column, name in ((rsi_metric, "RSI 9"), (ema_metric, "EMA 3"), (wma_metric, "WMA 21")):
         value = latest[name]
         column.metric(name, f"{value:.2f}" if pd.notna(value) else "—")
@@ -1665,7 +1771,7 @@ def stock_rsi_crossover_view(symbol, history, lower, upper):
     matches = readings[readings["RSI in range"] & readings["Crossover"].isin(["Bullish", "Bearish"])]
     price_height, rsi_height = chart_panel_heights()
     chart = stock_chart(history, "Daily", price_height=price_height, rsi_height=rsi_height)
-    for side, color in (("Bullish", "#166e8c"), ("Bearish", "#9b4e83")):
+    for side, color in (("Bullish", UP_COLOR), ("Bearish", DOWN_COLOR)):
         events = matches[matches["Crossover"] == side]
         if not events.empty:
             chart.add_trace(go.Scatter(
@@ -1679,7 +1785,7 @@ def stock_rsi_crossover_view(symbol, history, lower, upper):
     if matches.empty:
         st.caption(f"No completed daily crossovers in the {lower}–{upper} range.")
         return
-    st.dataframe(
+    strategy_dataframe(
         matches.drop(columns="RSI in range").rename_axis("Session").reset_index().iloc[::-1].head(20),
         width="stretch", hide_index=True,
         column_config={
@@ -1726,7 +1832,7 @@ def crossover_exit_comparison_view(selected, baseline, return_column):
         columns[f"Trades · {suffix}"] = st.column_config.NumberColumn(f"{label} trades")
         columns[f"Win rate · {suffix}"] = st.column_config.NumberColumn(f"{label} win rate (%)", format="%.1f")
         columns[f"{return_column} · {suffix}"] = st.column_config.NumberColumn(f"{label} net return (%)", format="%+.3f")
-    st.dataframe(comparison, width="stretch", hide_index=True, placeholder="—", column_config=columns)
+    strategy_dataframe(comparison, width="stretch", hide_index=True, placeholder="—", column_config=columns)
 
 
 def stock_rsi_backtest_view(symbol, history, lower, upper):
@@ -1875,7 +1981,7 @@ def stock_rsi_sweep_view(lower, upper):
     else:
         st.write(f"**{len(result.comparison)} of {count} settings** met both profitability criteria. "
                  "Win rate pools closed trades, and stocks with zero closed trades contribute 0% to equal-weighted return.")
-    st.dataframe(
+    strategy_dataframe(
         result.comparison, width="stretch", hide_index=True,
         column_config={
             "Win rate": st.column_config.NumberColumn("Win rate (%)", format="%.2f"),
@@ -1895,10 +2001,12 @@ def stock_backtest_view(symbol, history, analysis):
     closed.metric("Closed trades", len(trades))
     win_rate = f"{(trades['P/L'] > 0).mean():.1%}" if not trades.empty else "—"
     win.metric("Win rate", win_rate, help="Profitable trades divided by all closed trades.")
-    profit.metric("Gross P/L (₹ per share)", f"{trades['P/L'].sum():+,.2f}",
-                  help="Sum of gross profits and losses with one share per trade.")
-    compound.metric("Gross compounded return", f"{(1 + trades['Return']).prod() - 1:+.2%}",
-                    help="Assumes proceeds are fully reinvested in each subsequent trade.")
+    with profit:
+        signed_summary("Gross P/L per share", trades["P/L"].sum(),
+                       help="Sum of gross profits and losses with one share per trade.")
+    with compound:
+        signed_summary("Gross compounded return", ((1 + trades["Return"]).prod() - 1) * 100, prefix="", suffix="%",
+                       help="Assumes proceeds are fully reinvested in each subsequent trade.")
 
     if analysis.plan is not None:
         last_close = history["Close"].iloc[-1]
@@ -1945,7 +2053,7 @@ def stock_backtest_view(symbol, history, analysis):
         "Exit date": st.column_config.DateColumn("Exit date", format="DD MMM YYYY"),
         "Return": st.column_config.NumberColumn("Return (%)", format="%+.2f"),
     })
-    st.dataframe(display, width="stretch", hide_index=True, column_config=column_config)
+    strategy_dataframe(display, width="stretch", hide_index=True, column_config=column_config)
 
 
 def reclaim_backtest_view(strategy):
@@ -2019,7 +2127,7 @@ def reclaim_stock_backtest_view(strategy):
 def single_stock_replay_view(
     summary, trades, key_prefix, *, stop_atr=STOP_ATR_MULTIPLE, target_r=TARGET_R_MULTIPLE,
 ):
-    st.dataframe(
+    strategy_dataframe(
         summary, width="stretch", hide_index=True, placeholder="—",
         column_config={
             "Win rate": st.column_config.NumberColumn("Win rate (%)", format="%.1f"),
@@ -2064,7 +2172,7 @@ def single_stock_replay_view(
         column: st.column_config.DateColumn(column, format="DD MMM YYYY")
         for column in ("Signal date", "Entry date", "Exit date")
     }
-    st.dataframe(
+    strategy_dataframe(
         selected.drop(columns=["Weekly filter", "Max sessions"]).iloc[::-1],
         width="stretch", hide_index=True,
         column_config={
@@ -2142,10 +2250,13 @@ def universe_comparison_view(result, cost_bps, *, precision):
             best_return = ranked["Equal-weight net return"].max()
             best_periods = ranked.loc[ranked["Equal-weight net return"] == best_return, "Max sessions"]
             periods = " / ".join(str(days) for days in best_periods)
-            column.metric(mode, f"{periods} sessions · {best_return:+.{precision}f}%",
-                          help="Highest equal-weight net return among the three holding limits.")
+            with column:
+                signed_summary(
+                    f"{mode} · {periods} sessions", best_return, prefix="", suffix="%", precision=precision,
+                    help="Highest equal-weight net return among the three holding limits.",
+                )
 
-    st.dataframe(
+    strategy_dataframe(
         result.comparison, width="stretch", hide_index=True, placeholder="—",
         column_config={
             "Equal-weight net return": st.column_config.NumberColumn("Equal-weight net (%)", format=f"%+.{precision}f"),
@@ -2193,7 +2304,7 @@ def main():
         )
         st.toggle(
             "Refresh prices every 5 minutes", key="auto_refresh_prices",
-            help="Refreshes the Morning Watchlist, Weekly Paper-Test Watchlist, active scanner, or Stock Strategy Signals "
+            help="Refreshes Home setups, the Morning Watchlist, Weekly Paper-Test Watchlist, active scanner, or Stock Strategy Signals "
                  "while this dashboard is open.",
         )
 

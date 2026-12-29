@@ -16,10 +16,11 @@ from chart_pattern_sweep import (
 )
 from chart_patterns import (
     ASCENDING_TRIANGLE, DESCENDING_TRIANGLE, DOUBLE_BOTTOM, DOUBLE_TOP, FAILED_BREAKDOWN, FAILED_BREAKOUT,
-    FLAGS, PATTERNS, SHOULDER_PATTERNS, PatternRules, scan_chart_patterns,
+    FLAGS, PATTERNS, SCANNER_MIN_RELATIVE_VOLUME, SHOULDER_PATTERNS, PatternRules, scan_chart_patterns,
 )
 from market_overview_backtest import WeeklySwingSettings
 from portfolio import PortfolioStore
+from strategy_display import signed_summary, strategy_dataframe
 
 CHART_PATTERNS = "Chart Pattern Scanner"
 STOCK_KEY = "pattern_chart_stock"
@@ -134,9 +135,10 @@ def chart_pattern_view(market_snapshot, stock_picker):
                                help="Weekly signals use completed weeks and are dated by their Friday label.")
         recent = second.number_input("Recent completed bars", 1, 20, 5,
                                      help="Show signals from this many completed market candles.")
-        volume_ratio = third.number_input("Minimum relative volume (×)", 0.0, 10.0, 2.0, 0.1,
-                                          help="2× requires at least twice the average volume over the prior range lookback. "
-                                               "Use 0 to disable the filter.")
+        volume_ratio = third.number_input(
+            "Minimum relative volume (×)", 0.0, 10.0, SCANNER_MIN_RELATIVE_VOLUME, 0.1,
+            help="2× requires at least twice the average volume over the prior range lookback. Use 0 to disable the filter.",
+        )
         patterns = st.multiselect("Patterns", PATTERNS, default=PATTERNS)
         first, second, third = st.columns(3)
         pivot = first.number_input("Pivot confirmation bars", 1, 8, 3,
@@ -197,7 +199,7 @@ def chart_pattern_view(market_snapshot, stock_picker):
         for signal in matches
     ])
     table_key = f"pattern_matches_{scan_number}_{side}"
-    st.dataframe(
+    strategy_dataframe(
         rows, hide_index=True, width="stretch", key=table_key,
         selection_mode="single-cell", on_select=lambda: _select_signal(table_key, matches),
         column_config={column: st.column_config.NumberColumn(format="%.2f")
@@ -324,7 +326,7 @@ def weekly_pattern_sweep_view(load_history, parse_multipliers):
     if profitable.empty:
         st.info("No setting had positive realized P/L after costs in this validation window.")
     else:
-        st.dataframe(profitable[["Rank", *realized]], hide_index=True, width="stretch", column_config=columns)
+        strategy_dataframe(profitable[["Rank", *realized]], hide_index=True, width="stretch", column_config=columns)
         no_profit = [pattern for pattern in PATTERNS if pattern in result.validation["Pattern"].values
                      and pattern not in profitable["Pattern"].values]
         if no_profit:
@@ -337,7 +339,7 @@ def weekly_pattern_sweep_view(load_history, parse_multipliers):
     )
     open_summary = profitable if not profitable.empty else result.validation
     summary_columns = ["Rank", *open_columns] if not profitable.empty else open_columns
-    st.dataframe(open_summary[summary_columns], hide_index=True, width="stretch", column_config=columns)
+    strategy_dataframe(open_summary[summary_columns], hide_index=True, width="stretch", column_config=columns)
     if result.open_positions:
         leaders = profitable.drop_duplicates("Pattern").set_index("Pattern")
         pattern = st.selectbox("Open positions for the highest-ranked setting in each pattern", list(leaders.index))
@@ -347,22 +349,22 @@ def weekly_pattern_sweep_view(load_history, parse_multipliers):
         if positions.empty:
             st.info("No positions remained open for this setting.")
         else:
-            st.dataframe(positions, hide_index=True, width="stretch", column_config=columns)
+            strategy_dataframe(positions, hide_index=True, width="stretch", column_config=columns)
 
     with st.expander("All validation results"):
-        st.dataframe(result.validation[[*realized, *open_columns[len(identifiers):], "Skipped or unfilled"]],
+        strategy_dataframe(result.validation[[*realized, *open_columns[len(identifiers):], "Skipped or unfilled"]],
                      hide_index=True, width="stretch", column_config=columns, placeholder="—")
     with st.expander("Training results"):
         st.caption(
             f"Earlier {settings.training_weeks} completed weeks with the same settings. "
             "Validation rankings use only validation trades."
         )
-        st.dataframe(result.training[[*realized, *open_columns[len(identifiers):], "Skipped or unfilled"]],
+        strategy_dataframe(result.training[[*realized, *open_columns[len(identifiers):], "Skipped or unfilled"]],
                      hide_index=True, width="stretch", column_config=columns, placeholder="—")
 
 
 def _weekly_paper_table(rows, columns):
-    st.dataframe(
+    strategy_dataframe(
         rows[columns], hide_index=True, width="stretch", placeholder="—",
         column_config={
             "Signal session": st.column_config.DateColumn(format="DD MMM YYYY"),
@@ -387,8 +389,10 @@ def _tracked_failed_breakdowns(tracked):
     active = tracked.loc[tracked["Exit session"].isna()]
     closed = tracked.loc[tracked["Exit session"].notna()]
     open_metric, realized_metric = st.columns(2)
-    open_metric.metric(f"Estimated P/L for {len(active)} open trades (₹)", f"{active[OPEN_PNL].sum():+,.2f}")
-    realized_metric.metric(f"Realized P/L for {len(closed)} closed trades (₹)", f"{closed[REALIZED_PNL].sum():+,.2f}")
+    with open_metric:
+        signed_summary(f"Estimated P/L for {len(active)} open trades", active[OPEN_PNL].sum())
+    with realized_metric:
+        signed_summary(f"Realized P/L for {len(closed)} closed trades", closed[REALIZED_PNL].sum())
     columns = ["Symbol", "Status", "Signal session", "Entry session", "Next-open entry (₹)", "Shares",
                "Stop loss (₹)", "Target (₹)"]
     if not active.empty:
@@ -488,8 +492,10 @@ def weekly_pattern_watchlist_view(load_history, load_stock_history):
         ordered_statuses = [*TRADE_STATUSES.values(), *counts.index.difference(TRADE_STATUSES.values())]
         st.caption(" · ".join(f"{counts.get(status, 0)} {status.lower()}" for status in ordered_statuses))
         realized, estimated = st.columns(2)
-        realized.metric("Realized net P/L (₹)", f"{rows[REALIZED_PNL].sum():+,.2f}")
-        estimated.metric("Estimated open P/L (₹)", f"{rows[OPEN_PNL].sum():+,.2f}")
+        with realized:
+            signed_summary("Realized net P/L", rows[REALIZED_PNL].sum())
+        with estimated:
+            signed_summary("Estimated open P/L", rows[OPEN_PNL].sum())
         columns = [
             "Symbol", "Status", "Next-open entry (₹)", "Shares", "Stop loss (₹)", "Target (₹)",
             REALIZED_PNL, OPEN_PNL, "Exit session", "Exit price (₹)", MARK_PRICE,

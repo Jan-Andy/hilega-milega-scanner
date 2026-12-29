@@ -1,5 +1,5 @@
 """Run the Home market scanners on one common trading-session snapshot."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 import requests
@@ -30,6 +30,7 @@ class MarketOverview:
     top_buys: pd.DataFrame
     top_sells: pd.DataFrame
     mixed: tuple[str, ...]
+    histories: dict[str, pd.DataFrame] = field(default_factory=dict)
 
 
 def _completed_histories(market, as_of):
@@ -86,7 +87,7 @@ def _restore_exchange_bars(completed, session):
     return tuple(sorted(restored))
 
 
-def scan_market_overview(market, as_of, strategies, *, use_exchange_fallback=False):
+def scan_market_overview(market, as_of, strategies, *, use_exchange_fallback=False, include_histories=False):
     completed = _completed_histories(market, as_of)
     session = max((bars.index[-1].normalize() for bars in completed.values()), default=None)
     recovered = _restore_exchange_bars(completed, session) if use_exchange_fallback and session is not None else ()
@@ -122,6 +123,7 @@ def scan_market_overview(market, as_of, strategies, *, use_exchange_fallback=Fal
         session, len(prices), len(market.prices.keys() | market.missing.keys()),
         tuple(sorted(market.missing)), tuple(sorted(market.prices.keys() - prices.keys())), recovered, groups,
         _top_setups(bullish, bearish, prices), _top_setups(bearish, bullish, prices), mixed,
+        prices if include_histories else {},
     )
 
 

@@ -23,6 +23,7 @@ from reclaim_backtest import PAPER_TEST_HOLDING_SESSIONS, PAPER_TEST_STOP_ATR, P
 
 
 from research_brief import ai_stock_brief_view, stock_brief_data
+from strategy_display import signed_summary, strategy_badge, strategy_dataframe
 from zerodha_view import ZERODHA_HOLDINGS, zerodha_holdings_view
 
 
@@ -119,13 +120,8 @@ def long_term_research_view(chart_view):
     table.insert(2, "Stock P/E", [valuations[symbol].stock_pe for symbol in symbols])
     table.insert(3, "Sector P/E", [valuations[symbol].sector_pe for symbol in symbols])
     table.insert(4, "Why", [decisions[symbol].reason for symbol in symbols])
-    colors = {
-        "Buy": "background-color: #dcfce7; color: #166534",
-        "Wait": "background-color: #fef3c7; color: #92400e",
-        "Avoid": "background-color: #fee2e2; color: #991b1b",
-    }
-    selection = st.dataframe(
-        table.style.map(colors.get, subset=["Status"]), width="stretch", hide_index=True,
+    selection = strategy_dataframe(
+        table, width="stretch", hide_index=True,
         key=f"long_term_review_{result.session:%Y%m%d}_{hash(tuple(symbols))}",
         on_select="rerun", selection_mode="single-cell",
         column_config={
@@ -152,7 +148,8 @@ The comparison uses the same NSE report for the stock and its peers. It requires
         row, _column = selection.selection.cells[0]
         stock = symbols[row]
         decision = decisions[stock]
-        st.subheader(f"{stock} · {decision.status}")
+        st.subheader(stock)
+        strategy_badge(decision.status)
         st.write(decision.reason)
         with st.expander("View each decision check", expanded=True):
             for check in decision.checks:
@@ -306,8 +303,8 @@ def swing_paper_trades_view(store):
     with performance_panel:
         columns = st.columns(4)
         columns[0].metric("Closed trades", len(performance.closed))
-        sign = "−" if performance.net_pnl < 0 else "+" if performance.net_pnl > 0 else ""
-        columns[1].metric("Net realized P/L", f"{sign}₹{abs(performance.net_pnl):,.2f}")
+        with columns[1]:
+            signed_summary("Net realized P/L", performance.net_pnl)
         columns[2].metric("Win rate", "—" if performance.win_rate is None else f"{performance.win_rate:.1f}%")
         columns[3].metric("Max realized drawdown", f"₹{performance.max_drawdown:,.2f}")
         st.caption(
@@ -320,7 +317,7 @@ def swing_paper_trades_view(store):
         return
 
     st.subheader("Closed paper trades")
-    st.dataframe(
+    strategy_dataframe(
         _trade_table(performance.closed)[[
             "Symbol", "Signal date", "Entry date", "Exit date", "Shares", "Entry", "Exit", "Stop",
             "Target", "Exit reason", "Cost per side (bps)", "Net P/L", "Net return",

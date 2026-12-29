@@ -19,6 +19,35 @@
 
 ## Scan all strategies
 
+**Top 2 trade setups** runs automatically on Home. The two highest-ranked
+stocks can be Buy or Sell setups. The shortlist uses the grouped market
+scanners and the latest daily and completed-week chart patterns with a 2×
+volume filter for the chart patterns. Weekly chart patterns count while the
+daily close holds beyond their confirmation level. A stock with opposing
+signals is skipped. Daily and weekly copies of the same chart pattern count
+once, and chart range breaks share their family with the regular breakout
+or breakdown. Use the sidebar refresh toggle to keep Home updated while the
+dashboard is open.
+
+Each card calculates a **planned entry range, stop loss, and target** from
+the completed-session snapshot when Home opens or refreshes. The plan uses
+the 20-session break level when that rule matched, otherwise the closest
+confirmed chart level or the signal close. The entry range extends **0.5 ×
+daily ATR 14** from the reference in the trade direction. The stop sits
+**1 × ATR** on the opposite side, and the target is **2R** from the far edge
+of the entry range. Here, **R** is the distance between that edge and the
+stop. **Latest price** uses a newer same-day NSE quote when available and
+shows its timestamp. The completed close is the fallback. A color-coded
+status compares the displayed price with the plan: green inside a buy range
+or at the target, blue inside a sell range, orange past the entry, and red
+at the stop. This compares the current price snapshot with the levels.
+
+Each card links to the stock chart and checks Yahoo Finance headlines and
+official NSE company filings from the last seven days. The card shows source
+links, publication dates, and positive or negative wording cues alongside
+the ranking. It also shows when a feed is unavailable or has no recent
+matching items.
+
 On **Home → Scan the market**, click **Scan All Strategies**. Market Desk runs the market scanners and the 5-day paper-test scanner on one Nifty 500 price snapshot. It shows the signal session, coverage, and all matches grouped by strategy. When a price history ends early, the scan can fill recent bars from the official NSE archive if the listed series and last overlapping close match. The bearish **20-Day Breakdown** group checks for a close below the prior 20-session low with volume above the prior 20-session average.
 
 The **Top 10 buy setups** and **Top 10 sell setups** each show up to ten distinct stocks. Ranking uses the number of matching signal families, then signal-session volume relative to the previous 20 sessions. **Daily Crossover** and **Daily + Weekly** count as one family. **Weekly Trend** appears in the groups as context. If a stock has both bullish and bearish signals, it appears in the groups and is excluded from the ranked lists.
