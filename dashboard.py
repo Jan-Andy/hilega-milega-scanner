@@ -1,3 +1,5 @@
+from math import isfinite
+
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -36,7 +38,29 @@ from hm_scanner import (
     wilder_rsi,
 )
 
-from reclaim_backtest import HOLDING_PERIODS, WEEKLY_MODES, reclaim_backtest, reclaim_universe_backtest
+from reclaim_backtest import (
+    HOLDING_PERIODS,
+    PAPER_TEST_HOLDING_SESSIONS,
+    PAPER_TEST_RSI_RANGE,
+    PAPER_TEST_STOP_ATR,
+    PAPER_TEST_TARGET_R,
+    WEEKLY_MODES,
+    reclaim_backtest,
+    reclaim_universe_backtest,
+    rsi_crossover_backtest,
+    rsi_crossover_exit_sweep,
+    rsi_crossover_exit_sweep_comparison,
+    rsi_crossover_paper_scan,
+    rsi_crossover_universe_backtest,
+)
+from listing_calendar import (
+    NSE_IPO_PAGE,
+    NSE_SECURITIES_PAGE,
+    load_ipo_issues,
+    load_listed_equities,
+    recent_listings,
+    upcoming_listings,
+)
 from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
 from research_brief import ai_stock_brief_view, holding_stock_brief_data
 from zerodha_view import handle_zerodha_callback
@@ -50,8 +74,11 @@ from stock_strategy import (
     analyze_stock,
     completed_daily_cutoff,
     completed_daily_history,
+    morning_watchlist,
     parse_nse_symbol,
     sector_performance,
+    stock_rsi_crossovers,
+    watchlist_hits,
 )
 
 APP_NAME = "Market Desk"
@@ -60,6 +87,10 @@ APP_SUBTITLE = "NSE watchlists, charts, and backtests"
 HOME = "Home"
 PORTFOLIO = "Portfolio"
 STOCK_STRATEGY = "Stock Strategy"
+RSI_SWEEP = "RSI Crossover Sweep"
+PAPER_TEST = "5-Day RSI Paper-Test Scanner"
+MORNING_WATCHLIST = "Morning Watchlist"
+STRATEGY_GUIDE = "Strategy Guide"
 STOCK_HISTORY_YEARS = 3
 PRICE_REFRESH_SECONDS = 300
 DEFAULT_PRICE_HEIGHT = 330
@@ -85,6 +116,9 @@ UP_COLOR = "#15998a"
 DOWN_COLOR = "#d96957"
 RSI_OVERSOLD = 30
 RSI_OVERBOUGHT = 70
+RSI_CROSSOVER_RANGE = (0, 30)
+DEFAULT_SWEEP_STOPS = "0.5, 1, 1.5, 2, 2.5, 3"
+DEFAULT_SWEEP_TARGETS = "0.25, 0.5, 0.75, 1, 1.5, 2, 3"
 CANDLE_COLUMNS = ["Open", "High", "Low", "Close"]
 
 
@@ -167,6 +201,26 @@ def reclaim_universe_history():
 @st.cache_data(ttl=300, max_entries=4, show_spinner=False)
 def reclaim_universe_results(as_of, cost_bps, strategy, _market):
     return reclaim_universe_backtest(_market, as_of, cost_bps, strategy=strategy)
+
+
+@st.cache_data(ttl=300, max_entries=4, show_spinner=False)
+def rsi_crossover_universe_results(as_of, cost_bps, lower, upper, stop_atr, target_r, _market):
+    return rsi_crossover_universe_backtest(
+        _market, as_of, cost_bps, lower=lower, upper=upper, stop_atr=stop_atr, target_r=target_r,
+    )
+
+
+@st.cache_data(ttl=300, max_entries=4, show_spinner=False)
+def rsi_crossover_sweep_results(as_of, cost, stops, targets, lower, upper, selection, _market):
+    if selection is None:
+        return rsi_crossover_exit_sweep_comparison(
+            _market, as_of, cost, stops, targets, lower=lower, upper=upper,
+        )
+    max_sessions, mode = selection
+    return rsi_crossover_exit_sweep(
+        _market, as_of, cost, stops, targets, lower=lower, upper=upper,
+        max_sessions=max_sessions, mode=mode,
+    )
 
 
 def enable_live_price_timer():
@@ -498,7 +552,7 @@ def home_view():
     with holding_link:
         st.button("Open Long-Term Holdings", on_click=go_to, args=(LONG_TERM_HOLDINGS,))
     sectors = st.container(border=True)
-    stock, portfolio = st.columns(2)
+    stock, portfolio, sweep, guide = st.columns(4)
     with stock, st.container(border=True):
         st.subheader("Analyze one stock")
         st.write("Check an NSE symbol for live setups, model stop and exit levels, and past trades.")
@@ -507,7 +561,25 @@ def home_view():
         st.subheader(PORTFOLIO)
         st.write("Track holdings and log simulated swing trades.")
         st.button("Open Portfolio", on_click=go_to, args=(PORTFOLIO,))
+    with sweep, st.container(border=True):
+        st.subheader(RSI_SWEEP)
+        st.write("Compare stop and target settings across the Nifty 500.")
+        st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
+    with guide, st.container(border=True):
+        st.subheader(STRATEGY_GUIDE)
+        st.write("Choose a scanner or backtest for the setup you want to study.")
+        st.button("Open Strategy Guide", on_click=go_to, args=(STRATEGY_GUIDE,))
+
+    listings = st.container()
     st.subheader("Scan the market")
+    with st.container(border=True):
+        st.markdown(f"#### {MORNING_WATCHLIST}")
+        st.caption("See up to five bullish and five bearish Nifty 500 setups from the last completed session.")
+        st.button("Open Morning Watchlist", on_click=go_to, args=(MORNING_WATCHLIST,))
+    with st.container(border=True):
+        st.markdown(f"#### {PAPER_TEST}")
+        st.caption("Find the latest Nifty 500 crossovers for the 5-session setup and see their paper entry and exit levels.")
+        st.button(f"Open {PAPER_TEST}", on_click=go_to, args=(PAPER_TEST,))
     for i, strategy in enumerate(STRATEGY_DESCRIPTIONS):
         if i % 2 == 0:
             columns = st.columns(2)
@@ -517,6 +589,59 @@ def home_view():
             st.button(f"Open {strategy}", on_click=go_to, args=(strategy,))
     with sectors:
         sector_performance_view()
+    with listings:
+        listing_calendar_view()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def listed_equity_snapshot():
+    return load_listed_equities()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def ipo_issue_snapshot():
+    return load_ipo_issues()
+
+
+def listing_calendar_view():
+    today = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
+    listed, upcoming = st.columns(2)
+    equities, missing_segments = listed_equity_snapshot()
+    recent = recent_listings(equities, today)
+    with listed, st.container(border=True):
+        st.markdown("#### Newly listed · last 2 years")
+        st.caption(f"{len(recent)} NSE equities · {(today - pd.DateOffset(years=2)):%d %b %Y} to {today:%d %b %Y}")
+        if missing_segments:
+            st.warning(f"Listing data unavailable for {', '.join(missing_segments)}.")
+        if not recent.empty:
+            st.dataframe(
+                recent, width="stretch", height=240, hide_index=True,
+                column_config={"Listed on": st.column_config.DateColumn(format="DD MMM YYYY")},
+            )
+        st.markdown(f"[NSE securities lists]({NSE_SECURITIES_PAGE})")
+
+    with upcoming, st.container(border=True):
+        st.markdown("#### Upcoming listings")
+        feeds, missing_feeds = ipo_issue_snapshot()
+        calendar = upcoming_listings(feeds, set(equities["Symbol"]), today)
+        pending = int(calendar["Listing date"].isna().sum())
+        if missing_feeds:
+            st.warning(f"NSE issue data unavailable for {', '.join(missing_feeds).lower()}.")
+        if calendar.empty:
+            if feeds:
+                st.info("NSE has no upcoming or recently closed equity IPOs to show right now.")
+        else:
+            st.caption(f"{len(calendar) - pending} scheduled · {pending} listing dates pending")
+            st.dataframe(
+                calendar, width="stretch", height=min(240, 38 + 35 * len(calendar)), hide_index=True, row_height=35,
+                column_config={
+                    "Listing date": st.column_config.DateColumn(format="DD MMM YYYY"),
+                    "Issue closes": st.column_config.DateColumn(format="DD MMM YYYY"),
+                },
+            )
+            if pending:
+                st.caption("A blank listing date means NSE has yet to publish it. The issue close is a separate date.")
+        st.markdown(f"[NSE IPO calendar]({NSE_IPO_PAGE})")
 
 
 @st.fragment(run_every=PRICE_REFRESH_SECONDS)
@@ -701,7 +826,7 @@ def zerodha_holding_chart(stock, exchange):
     ai_stock_brief_view(holding_stock_brief_data(stock, exchange, history), chart_only=True)
 
 
-def selected_stock_chart(stock, *, show_long_sma=False):
+def selected_stock_chart(stock, *, watchlist_levels=None, show_long_sma=False):
     symbol = f"{stock}.NS"
     try:
         with st.spinner(f"Loading {stock} chart…"):
@@ -716,10 +841,12 @@ def selected_stock_chart(stock, *, show_long_sma=False):
         return
 
     source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
-    _render_selected_stock_chart(stock, symbol, history, source, show_long_sma=show_long_sma)
+    _render_selected_stock_chart(
+        stock, symbol, history, source, watchlist_levels=watchlist_levels, show_long_sma=show_long_sma,
+    )
 
 
-def _render_selected_stock_chart(stock, symbol, history, source, *, show_long_sma=False):
+def _render_selected_stock_chart(stock, symbol, history, source, *, watchlist_levels=None, show_long_sma=False):
     st.subheader(f"{stock} chart")
     st.caption(f"Latest session {history.index[-1]:%d %b %Y} · {source}")
     interval = st.radio("Chart interval", ["Daily", "Weekly"], horizontal=True, key="selected_stock_chart_interval")
@@ -727,18 +854,132 @@ def _render_selected_stock_chart(stock, symbol, history, source, *, show_long_sm
     chart = stock_chart(
         history, interval, show_long_sma=show_long_sma, price_height=price_height, rsi_height=rsi_height,
     )
+    if watchlist_levels is not None:
+        st.caption(
+            f"Watchlist reference levels · {watchlist_levels.session:%d %b %Y} signal session. "
+            "Markers show the first reported touch of each level after that session. "
+            "Daily bars show the date of a touch. The order of moves within a bar is unknown."
+        )
+        add_watchlist_chart_levels(chart, watchlist_levels)
+        add_watchlist_chart_markers(chart, history, watchlist_levels, interval)
     st.plotly_chart(chart, width="stretch", config=PRICE_CHART_CONFIG, key=f"selected_stock_chart_{symbol}_{interval}")
+
+
+def add_watchlist_chart_levels(chart, levels):
+    range_label, shade, ink = (
+        ("Buy range", "#22c55e", "#166534") if levels.bullish else ("Sell range", "#3b82f6", "#1e40af")
+    )
+    chart.add_hrect(
+        y0=levels.low, y1=levels.high, fillcolor=shade, opacity=0.23,
+        line_width=0, layer="below", row=1, col=1,
+    )
+    chart.add_annotation(
+        x=0.5, y=(levels.low + levels.high) / 2, xref="x domain", yref="y",
+        text=range_label, showarrow=False, bgcolor="#ffffff", borderpad=3,
+        font=dict(color=ink, size=11),
+    )
+    for label, price, color, background, position in (
+        ("Target", levels.target, "#0f766e", "#ccfbf1", "top left"),
+        ("Invalidation", levels.invalidation, "#b91c1c", "#fee2e2", "bottom left"),
+    ):
+        chart.add_hline(
+            y=price, line_color=color, line_dash="dash", line_width=1.5,
+            annotation_text=f"{label} · ₹{price:,.2f}", annotation_position=position,
+            annotation_font=dict(color=color, size=11), annotation_bgcolor=background, annotation_borderpad=3,
+            row=1, col=1,
+        )
+
+
+def add_watchlist_chart_markers(chart, history, levels, interval):
+    styles = {
+        "Buy range entered": ("triangle-up", "#166534"),
+        "Sell range entered": ("triangle-down", "#1e40af"),
+        "Target reached": ("diamond", "#0f766e"),
+        "Invalidation reached": ("x", "#b91c1c"),
+    }
+    for hit in watchlist_hits(history, levels):
+        candle_date = hit.session
+        if interval == "Weekly":
+            candle_date = pd.offsets.Week(weekday=4).rollforward(candle_date)
+        marker, color = styles[hit.kind]
+        chart.add_trace(
+            go.Scatter(
+                x=[candle_date], y=[hit.price], name=hit.kind, mode="markers",
+                marker=dict(symbol=marker, color=color, size=12, line=dict(color="white", width=1)),
+                customdata=[hit.session.strftime("%d %b %Y")],
+                hovertemplate=f"{hit.kind}<br>%{{customdata}} · ₹%{{y:,.2f}}<extra></extra>",
+            ),
+            row=1, col=1,
+        )
+
+
+def strategy_guide_view():
+    st.title(STRATEGY_GUIDE)
+    st.subheader("Worked example · 5-day RSI paper trade")
+    st.caption("Hypothetical prices for one stock. Follow the example after the daily session and again at the next open.")
+    st.markdown("""
+Use the **5-Day RSI Paper-Test Scanner** to find a current signal. Use **RSI Crossover Sweep** when you want to compare historical stop and target settings.
+
+1. **Monday after 4 p.m. IST, check the scanner.** Suppose a sample stock closes at ₹100 with RSI 9 at **28**. Its fast RSI average (EMA 3) was **23** yesterday, below the slow average (WMA 21) at **24**. Today the fast average is **25.5**, above the slow average at **24.5**. The averages crossed and RSI is in the **0–30** range, so this is a signal. If the scanner has no match for the displayed session, there is no new entry to log.
+2. **Tuesday after the open, refresh the scan.** Before the opening price arrives, the scanner uses Monday's ₹100 close as an estimate. Suppose the stock actually opens at **₹101**. That is your simulated entry. Copy the updated levels to your paper-trade log and count Tuesday as day 1.
+
+| Plan | After Monday's close (estimate) | After Tuesday's open (paper trade) |
+| --- | ---: | ---: |
+| Entry | ₹100.00 | ₹101.00 |
+| Stop loss | ₹94.00 | ₹95.00 |
+| Target | ₹101.50 | ₹102.50 |
+
+Monday's **ATR 14** in this example is **₹4**, a measure of recent daily price movement. The stop distance is **1.5 × ₹4 = ₹6**. That ₹6 is **1R**, the initial risk per share. The **0.25R** target is **₹1.50 above entry**.
+
+3. **Log the first exit.** If price reaches **₹102.50** with the stop untouched, record a target exit. At **0.10% cost per side**, that is about **₹1.30 net profit per share**. If price falls to the **₹95 stop** first, record a stop exit. An opening gap through either level uses the opening price. If both levels are touched on the same daily bar, record the stop first. If RSI closes below both of its averages, the model exits at the next open. If the trade is still open at the end of trading session 5, record that session's close.
+""")
+    st.button(f"Open {PAPER_TEST}", on_click=go_to, args=(PAPER_TEST,))
+    st.subheader("Choose a strategy")
+    st.markdown("""
+| What you want to check | Where to go | What to look for |
+| --- | --- | --- |
+| A morning shortlist of bullish and bearish price setups | **Morning Watchlist** | Uses the last completed session. Refresh during the day to check the latest available price for each name. |
+| One stock's signals, stop and exit levels, or past trades | **Stock Strategy → Signals** or **Backtest** | Pick a ticker and check its latest completed session or inspect its trade history. |
+| An early oversold momentum crossover | **Stock Strategy → RSI Crossover** | EMA 3 crosses above WMA 21 on RSI 9. Keep the default 0–30 range to study signals while RSI is still oversold. |
+| An oversold bounce after RSI recovers above 30 | **Oversold Reclaim** | RSI 9 crosses above 30, stays below 50, and finishes above both of its moving averages. |
+| A stronger daily momentum setup | **Hilega Milega RSI Reclaim** or **Daily Crossover** | Reclaim tracks RSI itself regaining both averages above 50. Daily Crossover tracks the two RSI averages crossing, with RSI above 50 and price above its five-session average. |
+| A daily signal with a weekly trend filter | **Daily + Weekly** | The daily crossover and weekly momentum conditions must both pass. Use **Weekly Trend** to check the broader weekly trend on its own. |
+| Price breaking out with volume | **Breakout** | The close exceeds the prior 20-session high and volume exceeds its prior 20-session average. |
+| A slower bullish or bearish trend change | **50/200-Day Crossover** | The 50-day price average crosses the 200-day average. |
+""")
+    st.subheader("Compare exits before paper-testing")
+    st.markdown("""
+1. Open **RSI Crossover Sweep** and keep **RSI 9 range** at **0–30** for the oversold crossover. Enter your stop multiples, target multiples, and estimated total cost per side. **10 bps is 0.10% per side.**
+2. Click **Run all 6 sweeps**. Use **5 sessions** to study shorter holds and **10 or 20 sessions** to allow more time. These are maximum holds. A stop, target, or RSI exit can close a trade earlier. Compare the same hold with and without weekly confirmation to see what the filter changes.
+3. Check **Trades**, **Equal-weight net**, and **Avg net per trade** alongside win rate. The table shows one qualifying setting per group. A group with zero qualifying settings has no winner. To see all qualifying pairs for one group, select its holding limit and weekly filter, then click **Run stop and target sweep**.
+4. Pick one setting for your paper test and keep it fixed while you log new signals. In the sweep, a **win** is a closed trade with positive net P/L after costs. Check the average net return as well, since a winning trade and a losing trade can have very different sizes.
+""")
+    st.caption("For daily checks, refresh after the NSE session. Stock Strategy uses 4 p.m. IST as its cutoff for the current daily bar. Confirm the displayed signal date before logging a trade.")
+    st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
 
 
 def stock_strategy_view():
     st.title(STOCK_STRATEGY)
     st.caption("Daily signals for one NSE stock, based on completed sessions.")
+    st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
     if "stock_input" not in st.session_state:
         st.session_state["stock_input"] = st.session_state.get("stock_lookup")
     lookup = stock_picker("NSE symbol or company", "stock_input")
     st.session_state["stock_lookup"] = lookup
-    if lookup is None:
-        return
+    views = ["Signals", "Backtest", "RSI Crossover"]
+    tabs = st.tabs(views, key="stock_view_tab", on_change="rerun")
+    for view, tab in zip(views, tabs):
+        if tab.open:
+            with tab:
+                if view == "RSI Crossover":
+                    stock_rsi_crossover_tab(lookup)
+                elif lookup is None:
+                    st.info("Select a stock above to view its data.")
+                else:
+                    show_stock_strategy_tab(lookup, view)
+
+
+def show_stock_strategy_tab(lookup, view, *, rsi_range=RSI_CROSSOVER_RANGE):
     try:
         symbol = parse_nse_symbol(lookup)
         if st.button("Refresh prices", key="refresh_stock_prices"):
@@ -761,18 +1002,20 @@ def stock_strategy_view():
         st.warning("No completed trading sessions were available.")
         return
 
-    analysis = analyze_stock(history)
     source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
     st.subheader(symbol.removesuffix(".NS"))
     st.caption(f"Signal session {history.index[-1]:%d %b %Y} · {source} · Data loaded {updated:%H:%M:%S} IST")
-    signals_tab, backtest_tab = st.tabs(["Signals", "Backtest"], key="stock_view_tab", on_change="rerun")
-    if signals_tab.open:
-        with signals_tab:
-            stock_signals_view(symbol, history, analysis)
+    if view == "RSI Crossover":
+        stock_rsi_crossover_view(symbol, history, *rsi_range)
         enable_live_price_timer()
-    if backtest_tab.open:
-        with backtest_tab:
-            stock_backtest_view(symbol, history, analysis)
+        return
+
+    analysis = analyze_stock(history)
+    if view == "Signals":
+        stock_signals_view(symbol, history, analysis)
+        enable_live_price_timer()
+    else:
+        stock_backtest_view(symbol, history, analysis)
 
 
 def stock_signals_view(symbol, history, analysis):
@@ -824,6 +1067,425 @@ def stock_signals_view(symbol, history, analysis):
             "- Signals use completed daily closes and represent a long-only model. "
             "Stop and target levels are close-based alerts. The dashboard does not place orders."
         )
+
+
+def stock_rsi_range():
+    return st.slider(
+        "RSI 9 range", min_value=0, max_value=100, value=RSI_CROSSOVER_RANGE,
+        key="stock_rsi_range", help="Both endpoints count. The range filters crossovers by RSI on the signal date.",
+    )
+
+
+def rsi_sweep_page():
+    st.title(RSI_SWEEP)
+    st.caption("All Nifty 500 · Bullish EMA 3 / WMA 21 crossover of RSI 9")
+    st.button("Open Strategy Guide", on_click=go_to, args=(STRATEGY_GUIDE,))
+    stock_rsi_sweep_view(*stock_rsi_range())
+
+
+def paper_test_scanner_view():
+    st.title(PAPER_TEST)
+    lower, upper = PAPER_TEST_RSI_RANGE
+    st.caption(
+        f"All Nifty 500 · Bullish EMA 3 / WMA 21 crossover of RSI 9 · RSI {lower}–{upper} · "
+        f"No weekly filter · {PAPER_TEST_HOLDING_SESSIONS}-session limit · "
+        f"{PAPER_TEST_STOP_ATR:g} × ATR stop · {PAPER_TEST_TARGET_R:g}R target"
+    )
+    st.write("Run after 4 p.m. IST and check the signal session shown below. "
+             "If you already have an open paper trade in a stock, skip a new entry.")
+    if st.button("Refresh paper-test scan", type="primary"):
+        reclaim_universe_history.clear()
+
+    try:
+        with st.spinner("Checking the latest completed session across the Nifty 500…"):
+            market, as_of = reclaim_universe_history()
+            result = rsi_crossover_paper_scan(market, as_of)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.error(f"Could not scan the Nifty 500. {exc}")
+        return
+
+    if result.last_session is not None:
+        st.subheader(f"Signal session · {result.last_session:%d %b %Y}")
+        st.caption(f"Data checked at {as_of:%d %b %Y, %H:%M} IST")
+    universe_coverage_view(result)
+    if not result.eligible:
+        st.warning("No stocks had usable crossover data for the latest completed session.")
+        return
+    if result.signals.empty:
+        st.info("No bullish crossover signals matched this setup on the displayed session.")
+        return
+
+    st.subheader(f"Latest signals · {len(result.signals)}")
+    st.caption("Before the next open is available, prices use the signal close as an estimate. "
+               "Refresh after the next open to update the paper entry, stop, and target using the published opening price.")
+    st.dataframe(
+        result.signals, width="stretch", hide_index=True,
+        column_config={
+            "Entry session": st.column_config.DateColumn(format="DD MMM YYYY"),
+            **{
+                column: st.column_config.NumberColumn(format="%.2f")
+                for column in ("RSI 9", "ATR 14", "Paper entry", "Stop loss", "Target")
+            },
+        },
+    )
+
+
+def morning_watchlist_view():
+    st.title(MORNING_WATCHLIST)
+    st.write("Open this page in the morning for setups from the last completed session. "
+             "Use **Refresh prices** or turn on **Refresh prices every 5 minutes** in the left menu.")
+    st.caption(
+        f"Strategy: close beyond the prior {BREAKOUT_SESSIONS}-session high or low on above-average volume. "
+        f"Minimum ₹{MIN_PRICE:g} close and {MIN_VOLUME:,} shares traded on the signal day. "
+        "Ranked by relative volume, then by how far the close broke the price level."
+    )
+    if st.button("Refresh prices", type="primary"):
+        market_snapshot.clear("NIFTY500")
+        watchlist_session_history.clear()
+
+    as_of = pd.Timestamp.now(tz="Asia/Kolkata")
+    try:
+        with st.spinner("Loading completed NSE sessions…"):
+            market = watchlist_session_history(completed_daily_cutoff(as_of))
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.error(f"Could not load the Nifty 500 watchlist. {exc}")
+        enable_live_price_timer()
+        return
+
+    quotes = None
+    if as_of >= as_of.normalize() + pd.Timedelta(hours=9, minutes=15):
+        try:
+            with st.spinner("Checking latest available prices…"):
+                quotes, _ = market_snapshot("NIFTY500")
+        except (requests.RequestException, ValueError, KeyError):
+            st.warning("Latest prices are unavailable. Status uses the completed NSE close.")
+    result = morning_watchlist(market, as_of, quotes=quotes)
+    total = len(market.prices) + len(market.missing)
+    if result.session is not None:
+        st.subheader(f"Signal session · {result.session:%d %b %Y}")
+    st.caption(
+        f"History downloaded for {len(market.prices)}/{total} stocks · {result.checked} checked on the signal session · "
+        f"Data fetched {as_of:%d %b %Y, %H:%M:%S} IST"
+    )
+    if result.checked < total:
+        st.warning(f"{total - result.checked} stocks lacked a usable signal bar or enough reference history.")
+    st.caption("The ranking uses completed NSE cash archive data. Status compares the latest available price "
+               "with the signal level. Range status compares that price with the entry range and exits. "
+               "It reflects the current snapshot. A stock can move through a level between updates.")
+    with st.expander("How the buy, sell, and exit levels are calculated"):
+        st.markdown("""
+These paper-trade references use **ATR 14**, a measure of recent daily price movement from the completed signal session.
+
+- **Bullish.** The buy range starts at the breakout and extends half an ATR above it. The invalidation level is one ATR below the breakout.
+- **Bearish.** The sell range runs from half an ATR below the breakdown up to the breakdown level. Use it to review an existing long position. The invalidation level is one ATR above the breakdown, and the downside target tracks the bearish move.
+- **Exit target.** Use the far edge of the range as the reference entry. The distance from that edge to invalidation is **1R**. The target is **2R** in the direction of the setup. The live price can move outside the range while the setup still holds.
+
+For a **₹100** breakout level and **₹4 ATR**, the buy range is **₹100–₹102**, the invalidation level is **₹96**, and the target is **₹114**. For a **₹100** breakdown with the same ATR, the sell range is **₹98–₹100**, the invalidation level is **₹104**, and the downside target is **₹86**.
+""")
+    st.caption("Click a stock in either watchlist to open its chart below that list.")
+    chart_key = "morning_watchlist_chart_stock"
+    selected = st.session_state.get(chart_key)
+    amber = "background-color: #fef3c7; color: #92400e"
+    neutral = "background-color: #f3f4f6; color: #374151"
+    colors = {
+        "Inside buy range": "background-color: #dcfce7; color: #166534",
+        "Inside sell range": "background-color: #dbeafe; color: #1e40af",
+        "Past buy range": amber,
+        "Past sell range": amber,
+        "Target reached": "background-color: #ccfbf1; color: #115e59",
+        "Invalidation reached": "background-color: #fee2e2; color: #991b1b",
+    }
+    for side, level, range_label, target_label, ranked in (
+        ("Bullish", "Breakout level (₹)", "Possible buy range", "Upside exit target (₹)", result.bullish),
+        ("Bearish", "Breakdown level (₹)", "Possible sell range", "Downside exit target (₹)", result.bearish),
+    ):
+        st.subheader(f"{side} watchlist")
+        if ranked.empty:
+            st.info("No qualifying setups for this side on the displayed session.")
+            continue
+
+        symbols = ranked["Symbol"].tolist()
+        # Reset the other table's cell selection when the chart switches sides.
+        inactive = selected is not None and selected not in symbols
+        table_key = f"morning_watchlist_{side}_{result.session:%Y%m%d}_{hash(tuple(symbols))}_{inactive}"
+        st.dataframe(
+            ranked.style.map(lambda status: colors.get(status, neutral), subset=["Range status"]),
+            width="stretch", hide_index=True, key=table_key, selection_mode="single-cell",
+            on_select=lambda table_key=table_key, symbols=symbols: select_result(table_key, chart_key, symbols),
+            column_order=[
+                "Rank", "Symbol", "Latest price", "Range status", "Reference range", "Exit invalidation",
+                "Exit target", "20-session level", "Status", "Signal close", "Relative volume", "Beyond level (%)",
+                "Price session",
+            ],
+            column_config={
+                "Reference range": st.column_config.TextColumn(range_label),
+                "Exit invalidation": st.column_config.NumberColumn("Invalidation (₹)", format="%.2f"),
+                "Exit target": st.column_config.NumberColumn(target_label, format="%.2f"),
+                "Price session": st.column_config.DateColumn(format="DD MMM YYYY"),
+                "Relative volume": st.column_config.NumberColumn("Relative volume (×)", format="%.2f"),
+                **{
+                    column: st.column_config.NumberColumn(f"{column} (₹)", format="%.2f")
+                    for column in ("Signal close", "Latest price")
+                },
+                "20-session level": st.column_config.NumberColumn(level, format="%.2f"),
+                "Beyond level (%)": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+        if selected in symbols:
+            selected_stock_chart(selected, watchlist_levels=result.levels.get(selected))
+    enable_live_price_timer()
+
+
+def stock_rsi_crossover_tab(lookup):
+    st.caption("Check whether EMA 3 of RSI 9 crossed WMA 21 of RSI 9 on a completed daily bar.")
+    lower, upper = stock_rsi_range()
+    scope = st.radio("Backtest scope", ["Single stock", RECLAIM_UNIVERSE], horizontal=True, key="stock_rsi_scope")
+    if scope == RECLAIM_UNIVERSE:
+        stock_rsi_universe_view(lower, upper)
+    elif lookup is None:
+        st.info("Select a stock above to view its chart and single-stock backtest.")
+    else:
+        show_stock_strategy_tab(lookup, "RSI Crossover", rsi_range=(lower, upper))
+
+
+def stock_rsi_crossover_view(symbol, history, lower, upper):
+    readings = stock_rsi_crossovers(history["Close"], lower, upper)
+    latest = readings.iloc[-1]
+    direction, rsi_metric, ema_metric, wma_metric = st.columns(4)
+    direction.metric("Latest bar crossover", latest["Crossover"])
+    for column, name in ((rsi_metric, "RSI 9"), (ema_metric, "EMA 3"), (wma_metric, "WMA 21")):
+        value = latest[name]
+        column.metric(name, f"{value:.2f}" if pd.notna(value) else "—")
+
+    if latest["Crossover"] == "Bullish" and latest["RSI in range"]:
+        st.success(f"Bullish momentum watch · RSI 9 is within {lower}–{upper}.")
+    elif pd.notna(latest["RSI 9"]):
+        location = "within" if latest["RSI in range"] else "outside"
+        st.caption(f"Latest RSI 9 is {location} the {lower}–{upper} range.")
+
+    stock_rsi_backtest_view(symbol, history, lower, upper)
+
+    matches = readings[readings["RSI in range"] & readings["Crossover"].isin(["Bullish", "Bearish"])]
+    price_height, rsi_height = chart_panel_heights()
+    chart = stock_chart(history, "Daily", price_height=price_height, rsi_height=rsi_height)
+    for side, color in (("Bullish", "#166e8c"), ("Bearish", "#9b4e83")):
+        events = matches[matches["Crossover"] == side]
+        if not events.empty:
+            chart.add_trace(go.Scatter(
+                x=events.index, y=events["RSI 9"], name=f"{side} EMA/WMA crossover", mode="markers",
+                marker=dict(color=color, size=11, symbol="diamond", line=dict(color="white", width=1)),
+                hovertemplate="RSI %{y:.2f}",
+            ), row=3, col=1)
+    st.plotly_chart(chart, width="stretch", config=PRICE_CHART_CONFIG, key=f"rsi_crossover_{symbol}")
+
+    st.subheader("Recent crossovers in range")
+    if matches.empty:
+        st.caption(f"No completed daily crossovers in the {lower}–{upper} range.")
+        return
+    st.dataframe(
+        matches.drop(columns="RSI in range").rename_axis("Session").reset_index().iloc[::-1].head(20),
+        width="stretch", hide_index=True,
+        column_config={
+            "Session": st.column_config.DateColumn("Session", format="DD MMM YYYY"),
+            **{name: st.column_config.NumberColumn(name, format="%.2f") for name in ("RSI 9", "EMA 3", "WMA 21")},
+        },
+    )
+
+
+def crossover_backtest_form(form_key, button_label, previous):
+    cost, stop_atr, target_r = previous or (10, STOP_ATR_MULTIPLE, TARGET_R_MULTIPLE)
+    with st.form(form_key):
+        stop_col, target_col, cost_col, action = st.columns([1, 1, 1, 1.5], vertical_alignment="bottom")
+        with stop_col:
+            stop_atr = st.number_input(
+                "Stop loss (× ATR)", min_value=0.01, value=float(stop_atr), step=0.25, format="%.2f",
+                help="The stop distance is this multiple of the signal-day ATR 14.",
+            )
+        with target_col:
+            target_r = st.number_input(
+                "Target (R)", min_value=0.01, value=float(target_r), step=0.25, format="%.2f",
+                help="One R is the distance from entry to the initial stop.",
+            )
+        with cost_col:
+            cost = st.number_input(
+                "Cost per side (bps)", min_value=0, max_value=9999, value=cost,
+                help="10 basis points equals 0.10% at entry and again at exit.",
+            )
+        with action:
+            submitted = st.form_submit_button(button_label, type="primary", width="stretch")
+    return submitted, (cost, stop_atr, target_r)
+
+
+def crossover_exit_comparison_view(selected, baseline, return_column):
+    keys = ["Max sessions", "Weekly filter"]
+    fields = [*keys, "Trades", "Win rate", return_column]
+    comparison = selected[fields].merge(
+        baseline[fields], on=keys, suffixes=(" · selected", " · default"), validate="one_to_one",
+    )
+    st.subheader(f"Compare with default {STOP_ATR_MULTIPLE:g} × ATR / {TARGET_R_MULTIPLE:g}R")
+    columns = {}
+    for suffix in ("selected", "default"):
+        label = suffix.capitalize()
+        columns[f"Trades · {suffix}"] = st.column_config.NumberColumn(f"{label} trades")
+        columns[f"Win rate · {suffix}"] = st.column_config.NumberColumn(f"{label} win rate (%)", format="%.1f")
+        columns[f"{return_column} · {suffix}"] = st.column_config.NumberColumn(f"{label} net return (%)", format="%+.3f")
+    st.dataframe(comparison, width="stretch", hide_index=True, placeholder="—", column_config=columns)
+
+
+def stock_rsi_backtest_view(symbol, history, lower, upper):
+    with st.expander("Backtest bullish crossover"):
+        st.caption("Compare 5-, 10-, and 20-session holding limits with and without weekly confirmation.")
+        if "Open" not in history or history["Open"].isna().any():
+            st.warning("This backtest requires an opening price for each completed session.")
+            return
+
+        requested = st.session_state.get("stock_rsi_backtest_settings")
+        submitted, settings = crossover_backtest_form(
+            "stock_rsi_backtest_form", "Run backtest", requested[1] if requested else None,
+        )
+        if submitted:
+            requested = symbol, settings
+            st.session_state["stock_rsi_backtest_settings"] = requested
+        if requested is None or requested[0] != symbol:
+            return
+
+        cost, stop_atr, target_r = requested[1]
+        summary, trades = rsi_crossover_backtest(
+            history, cost, lower=lower, upper=upper, stop_atr=stop_atr, target_r=target_r,
+        )
+        st.caption(f"RSI 9 range {lower}–{upper} · {stop_atr:g} × ATR stop · {target_r:g}R target · "
+                   f"{cost} bps per side · {history.index[0]:%d %b %Y} to {history.index[-1]:%d %b %Y}")
+        st.write("**No weekly filter** tests each eligible bullish crossover. "
+                 "**Weekly confirmation required** also requires RSI 9 above 50 and EMA 3 above WMA 21 "
+                 "on the most recent completed weekly bar available on the signal date.")
+        if (stop_atr, target_r) != (STOP_ATR_MULTIPLE, TARGET_R_MULTIPLE):
+            baseline, _ = rsi_crossover_backtest(history, cost, lower=lower, upper=upper)
+            crossover_exit_comparison_view(summary, baseline, "Compounded net return")
+        single_stock_replay_view(summary, trades, "stock_rsi", stop_atr=stop_atr, target_r=target_r)
+
+
+def stock_rsi_universe_view(lower, upper):
+    mode = st.radio("Backtest mode", ["Single setting", "Stop and target sweep"], horizontal=True)
+    if mode == "Stop and target sweep":
+        stock_rsi_sweep_view(lower, upper)
+    else:
+        stock_rsi_universe_comparison_view(lower, upper)
+
+
+def stock_rsi_universe_comparison_view(lower, upper):
+    st.subheader("Backtest bullish crossover")
+    st.caption("Compare 5-, 10-, and 20-session holding limits with and without weekly confirmation.")
+    requested = st.session_state.get("stock_rsi_universe_settings")
+    submitted, settings = crossover_backtest_form("stock_rsi_universe_form", "Run Nifty 500 backtest", requested)
+    if submitted:
+        requested = settings
+        st.session_state["stock_rsi_universe_settings"] = requested
+    if requested is None:
+        return
+
+    cost, stop_atr, target_r = requested
+    baseline = None
+    try:
+        with st.spinner("Loading Nifty 500 history and replaying the comparisons…"):
+            market, as_of = reclaim_universe_history()
+            result = rsi_crossover_universe_results(as_of, cost, lower, upper, stop_atr, target_r, market)
+            if (stop_atr, target_r) != (STOP_ATR_MULTIPLE, TARGET_R_MULTIPLE) and not result.comparison.empty:
+                baseline = rsi_crossover_universe_results(
+                    as_of, cost, lower, upper, STOP_ATR_MULTIPLE, TARGET_R_MULTIPLE, market,
+                )
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.error(f"Could not run the universe backtest. {exc}")
+        return
+
+    st.caption(f"RSI 9 range {lower}–{upper} · {stop_atr:g} × ATR stop · {target_r:g}R target · Next-open entries")
+    universe_comparison_view(result, cost, precision=3)
+    if baseline is not None:
+        crossover_exit_comparison_view(result.comparison, baseline.comparison, "Equal-weight net return")
+
+
+def sweep_multipliers(text, label):
+    try:
+        values = tuple(dict.fromkeys(float(part) for part in text.split(",") if part.strip()))
+    except ValueError as exc:
+        raise ValueError(f"Enter comma-separated numbers for {label}.") from exc
+    if not values or not all(isfinite(value) and value > 0 for value in values):
+        raise ValueError(f"Enter at least one positive, finite value for {label}.")
+    return values
+
+
+def stock_rsi_sweep_view(lower, upper):
+    st.subheader("Stop and target sweep")
+    st.caption("Test every stop with every target in the selected RSI range. Choose one holding limit and weekly filter, or compare all six combinations.")
+    requested = st.session_state.get("stock_rsi_sweep_request")
+    initial = requested or (DEFAULT_SWEEP_STOPS, DEFAULT_SWEEP_TARGETS, 20, WEEKLY_MODES[0], 10)
+    with st.form("stock_rsi_sweep_form"):
+        stop_col, target_col = st.columns(2)
+        with stop_col:
+            stop_input = st.text_input("Stop loss values (× ATR)", value=initial[0], help="Comma-separated ATR multiples.")
+        with target_col:
+            target_input = st.text_input("Target values (R)", value=initial[1], help="Comma-separated multiples of initial risk.")
+        period_col, weekly_col, cost_col = st.columns(3)
+        with period_col:
+            period = st.selectbox(
+                "Holding limit", HOLDING_PERIODS, index=HOLDING_PERIODS.index(initial[2]),
+                format_func=lambda days: f"{days} sessions",
+            )
+        with weekly_col:
+            mode = st.selectbox("Weekly filter", WEEKLY_MODES, index=WEEKLY_MODES.index(initial[3]))
+        with cost_col:
+            cost = st.number_input("Cost per side (bps)", min_value=0, max_value=9999, value=initial[4])
+        run_single = st.form_submit_button("Run stop and target sweep", type="primary")
+        run_all = st.form_submit_button("Run all 6 sweeps")
+    if run_single or run_all:
+        requested = stop_input, target_input, period, mode, cost
+        st.session_state["stock_rsi_sweep_request"] = requested
+        st.session_state["stock_rsi_sweep_all"] = run_all
+    if requested is None:
+        return
+
+    stop_input, target_input, period, mode, cost = requested
+    compare_all = st.session_state.get("stock_rsi_sweep_all", False)
+    selection = None if compare_all else (period, mode)
+    try:
+        stops = sweep_multipliers(stop_input, "stop loss")
+        targets = sweep_multipliers(target_input, "target")
+        with st.spinner("Loading Nifty 500 history and testing stop and target combinations…"):
+            market, as_of = reclaim_universe_history()
+            result = rsi_crossover_sweep_results(as_of, cost, stops, targets, lower, upper, selection, market)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        st.error(f"Could not run the sweep. {exc}")
+        return
+
+    count = len(stops) * len(targets)
+    if compare_all:
+        st.subheader("Highest qualifying win rate by holding limit and weekly filter")
+        st.caption(f"RSI 9 range {lower}–{upper} · {count} stop and target pairs per combination")
+    else:
+        st.subheader("Profitable settings ranked by win rate")
+        st.caption(f"RSI 9 range {lower}–{upper} · {period}-session limit · {mode}")
+    universe_coverage_view(result, cost)
+    if not result.eligible:
+        st.warning("No constituents had enough usable history for the sweep.")
+        return
+    st.caption(f"Completed sessions from {result.first_session:%d %b %Y} to {result.last_session:%d %b %Y}.")
+    st.caption("Settings must have both positive equal-weighted net return and positive average net return per trade after costs.")
+    if result.comparison.empty:
+        st.info(f"None of the {count} tested settings met both profitability criteria.")
+        return
+
+    if compare_all:
+        st.caption("Groups with zero qualifying settings have blank winner values.")
+    else:
+        st.write(f"**{len(result.comparison)} of {count} settings** met both profitability criteria. "
+                 "Win rate pools closed trades, and stocks with zero closed trades contribute 0% to equal-weighted return.")
+    st.dataframe(
+        result.comparison, width="stretch", hide_index=True,
+        column_config={
+            "Win rate": st.column_config.NumberColumn("Win rate (%)", format="%.2f"),
+            "Equal-weight net return": st.column_config.NumberColumn("Equal-weight net (%)", format="%+.4f"),
+            "Avg net return": st.column_config.NumberColumn("Avg net per trade (%)", format="%+.4f"),
+        },
+    )
 
 
 def stock_backtest_view(symbol, history, analysis):
@@ -954,6 +1616,12 @@ def reclaim_stock_backtest_view(strategy):
                f"{requested[1]} bps per side")
     st.write("**No weekly filter** takes any eligible daily reclaim. **Weekly confirmation required** "
              "takes only signals confirmed by the most recent completed weekly bar on the signal date.")
+    single_stock_replay_view(summary, trades, strategy)
+
+
+def single_stock_replay_view(
+    summary, trades, key_prefix, *, stop_atr=STOP_ATR_MULTIPLE, target_r=TARGET_R_MULTIPLE,
+):
     st.dataframe(
         summary, width="stretch", hide_index=True, placeholder="—",
         column_config={
@@ -966,7 +1634,8 @@ def reclaim_stock_backtest_view(strategy):
     with st.expander("Entry and exit rules"):
         st.markdown(
             "- Enter at the next trading session's open, with one open trade per comparison.\n"
-            "- The stop starts 2 × signal-day ATR 14 below entry. The target is twice that risk above entry. "
+            f"- The stop starts {stop_atr:g} × signal-day ATR 14 below entry. "
+            f"The target is {target_r:g} × that risk above entry. "
             "Stops and targets use daily highs and lows. Opening gaps use the open price. "
             "If both levels are touched within the same session, the replay counts the stop first.\n"
             "- RSI below both averages at the close triggers an exit at the next open. "
@@ -982,10 +1651,10 @@ def reclaim_stock_backtest_view(strategy):
     period_col, mode_col = st.columns(2)
     with period_col:
         period = st.selectbox(
-            "Holding limit", HOLDING_PERIODS, format_func=lambda days: f"{days} sessions", key=f"{strategy}_period",
+            "Holding limit", HOLDING_PERIODS, format_func=lambda days: f"{days} sessions", key=f"{key_prefix}_period",
         )
     with mode_col:
-        mode = st.selectbox("Weekly filter", WEEKLY_MODES, key=f"{strategy}_weekly_filter")
+        mode = st.selectbox("Weekly filter", WEEKLY_MODES, key=f"{key_prefix}_weekly_filter")
     selected = trades[(trades["Max sessions"] == period) & (trades["Weekly filter"] == mode)]
     if selected.empty:
         st.info("This comparison has no closed trades.")
@@ -1035,9 +1704,14 @@ def reclaim_universe_view(strategy):
         st.error(f"Could not run the universe backtest. {exc}")
         return
 
-    st.subheader("Nifty 500 comparison")
-    st.caption(f"History downloaded for {result.downloaded}/{result.total} stocks · "
-               f"{result.eligible} eligible · {requested_cost} bps per side")
+    universe_comparison_view(result, requested_cost, precision=3 if strategy == OVERSOLD_RECLAIM else 2)
+
+
+def universe_coverage_view(result, cost_bps=None):
+    caption = f"History downloaded for {result.downloaded}/{result.total} stocks · {result.eligible} eligible"
+    if cost_bps is not None:
+        caption += f" · {cost_bps} bps per side"
+    st.caption(caption)
     if result.short_histories or result.unavailable:
         with st.expander(f"Coverage details · {len(result.short_histories) + len(result.unavailable)} excluded"):
             if result.short_histories:
@@ -1045,9 +1719,14 @@ def reclaim_universe_view(strategy):
                     f"{symbol.removesuffix('.NS')} ({sessions})"
                     for symbol, sessions in sorted(result.short_histories.items())
                 )
-                st.write(f"Fewer than {MIN_SESSIONS} sessions · {details}")
+                st.write(f"Insufficient completed sessions · {details}")
             for symbol, reason in sorted(result.unavailable.items()):
                 st.write(f"{symbol.removesuffix('.NS')} · {reason}")
+
+
+def universe_comparison_view(result, cost_bps, *, precision):
+    st.subheader("Nifty 500 comparison")
+    universe_coverage_view(result, cost_bps)
     if result.comparison.empty:
         st.warning("No constituents had enough usable history for the backtest.")
         return
@@ -1056,7 +1735,6 @@ def reclaim_universe_view(strategy):
              "weights. Stocks with zero closed trades contribute 0%. Win rate and average trade return "
              "pool closed trades across stocks. The universe uses current Nifty 500 membership.")
 
-    precision = 3 if strategy == OVERSOLD_RECLAIM else 2
     for column, mode in zip(st.columns(2), WEEKLY_MODES):
         ranked = result.comparison[
             (result.comparison["Weekly filter"] == mode) & (result.comparison["Trades"] > 0)
@@ -1112,12 +1790,13 @@ def main():
     with st.sidebar:
         st.subheader("Explore")
         strategy = st.radio(
-            "Page or strategy", [HOME, PORTFOLIO, LONG_TERM_HOLDINGS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS],
+            "Page or strategy", [HOME, PORTFOLIO, LONG_TERM_HOLDINGS, MORNING_WATCHLIST, STOCK_STRATEGY,
+             RSI_SWEEP, PAPER_TEST, STRATEGY_GUIDE, *STRATEGY_DESCRIPTIONS],
             key="active_strategy", label_visibility="collapsed",
         )
         st.toggle(
             "Refresh prices every 5 minutes", key="auto_refresh_prices",
-            help="Refreshes the active scanner or Stock Strategy Signals while this dashboard is open.",
+            help="Refreshes the Morning Watchlist, active scanner, or Stock Strategy Signals while this dashboard is open.",
         )
 
     if strategy == HOME:
@@ -1129,8 +1808,21 @@ def main():
     if strategy == LONG_TERM_HOLDINGS:
         portfolio_view(long_term_stock_chart, holdings_only=True)
         return
+    if strategy == MORNING_WATCHLIST:
+        morning_watchlist_view()
+        return
     if strategy == STOCK_STRATEGY:
         stock_strategy_view()
+        return
+
+    if strategy == RSI_SWEEP:
+        rsi_sweep_page()
+        return
+    if strategy == PAPER_TEST:
+        paper_test_scanner_view()
+        return
+    if strategy == STRATEGY_GUIDE:
+        strategy_guide_view()
         return
 
     if strategy in RECLAIM_STRATEGIES:
@@ -1150,6 +1842,7 @@ def market_scan_view(strategy):
     heading, actions = st.columns([4, 1], vertical_alignment="center")
     with heading:
         st.title(APP_NAME)
+        st.caption(APP_SUBTITLE)
     with actions:
         if st.button("Refresh prices", width="stretch"):
             market_snapshot.clear()

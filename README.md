@@ -79,7 +79,7 @@ Both setups run the virtual environment's Python directly.
 .\.venv\Scripts\python.exe -m streamlit run dashboard.py --server.address 127.0.0.1
 ```
 
-Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch between scanners, **Stock Strategy**, **Portfolio**, and **Long-Term Holdings**.
+Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch between scanners, **Stock Strategy**, **RSI Crossover Sweep**, and **Strategy Guide**. Home also links directly to the sweep and guide.
 
 1. **Scan the market.** Select a strategy. Click a result or type a ticker or company name in **Chart symbol** to load a chart for a stock in that scanner's universe.
 2. **Analyze one stock.** Open **Stock Strategy**, type a few letters, and select a suggestion to load its signals and chart. The model combines 20-session breakouts and breakdowns, 50/200-day price crosses, and RSI 14 crosses of 50.
@@ -90,7 +90,7 @@ Open [the local dashboard](http://127.0.0.1:8501). Use the ☰ menu to switch be
 
 Open **Long-Term Holdings** directly from Home or the ☰ menu, or use its tab inside **Portfolio**. Enter a ticker or fund code, shares or units, and the average cost per unit in rupees. Pick an existing holding in the form to update its units or cost. The total cost basis shows how much you recorded as invested. **Long-Term Buy Research** shows up to six stocks from current Nifty500 Quality 50 members, one per industry, that are above their 200-day average. It ranks them by lower trailing volatility and displays historical drawdown. Use **Refresh shortlist** to rerun the screen. Click a stock to open its chart with the 200-day moving average and review the latest available quarterly revenue, net income, diluted EPS, and valuation. The review shows the reporting quarter, quote time when available, and source links. Each candidate has a **Buy / Wait / Avoid** screening status and its reasons. **Buy** requires a close above the 200-day average, positive quarterly net income, year-over-year growth in both revenue and diluted EPS, and a positive stock P/E at or below its sector median. Both ratios use the same dated NSE P/E report. The sector median excludes the stock itself and requires at least three other Nifty 500 stocks in the same sector with positive P/E. **Avoid** flags a close below the average or net income at or below zero. Other cases show **Wait**, including missing comparable figures.
 
-In **Swing Paper Trades**, use **Log a paper entry** to record a 5-day RSI crossover signal and the next session’s opening price. Enter the signal and entry dates, signal-day ATR 14, paper shares, and cost per side. The journal calculates the stop at **1.5 × ATR** below entry and the target at **0.25R** above entry. Use **Log a paper exit** to record the exit date, fill price, and reason. Count the entry session as day one.
+In **Swing Paper Trades**, use **Log a paper entry** when you have the next session’s opening price for a signal from **5-Day RSI Paper-Test Scanner**. Enter the signal and entry dates, signal-day ATR 14, paper shares, and cost per side. The journal calculates the stop at **1.5 × ATR** below entry and the target at **0.25R** above entry. The setup uses RSI 9 in **0–30**, no weekly filter, and a five-session maximum. Use **Log a paper exit** to enter the exit date, fill price, and reason. When you log a time exit, count the entry session as day one.
 
 For example, a **₹101** entry with **₹4 ATR** gives a **₹95** stop and **₹102.50** target. For 100 paper shares, an exit at that target earns **₹129.65 net** at 10 bps per side. The journal shows net P/L and win rate for closed trades. Maximum realized drawdown is the largest drop from a prior peak in end-of-day cumulative net P/L, starting at ₹0.
 
@@ -102,9 +102,69 @@ For broker holdings, see [Broker integrations](#broker-integrations).
 
 Add an OpenAI API key under [AI Stock Brief credentials](#ai-stock-brief-credentials). Open **Long-Term Holdings → Long-Term Buy Research** and click a stock. **AI Stock Brief** summarizes the 200-day trend, latest reported quarter, valuation against sector peers, and gaps to investigate. The existing Buy / Wait / Avoid status comes from the rule-based screen. The AI receives only the selected stock's public research figures and screen checks. Requests use your OpenAI API account and may incur usage charges. See [OpenAI model pricing](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
 
+### Check new and upcoming listings
+
+Home shows two NSE panels. **Newly listed · last 2 years** lists Mainboard and SME equities by the listing date in the exchange’s securities lists. **Upcoming listings** shows equity IPOs with a published listing date, along with open, forthcoming, or recently closed issues whose listing date is pending. A closed issue with a pending date appears for up to 14 days after issue close.
+
 ### Check sector performance
 
 The **Nifty 500 sector performance** panel on Home refreshes automatically every five minutes while the page is open. During the trading day it uses the NSE Nifty 500 live-equity snapshot, which supplies the latest available prices and comparable prior closes in one response. If current-session quotes are unavailable, it shows the last two completed closes. The panel shows the price basis and how many stocks have comparable prices. Quotes may be delayed. It averages each sector's stock returns with equal weight per stock and marks positive moves green and negative moves red. Each compact tile shows the sector name above a divider, with the percentage change and direction arrow below it. The boxes reorder from highest to lowest percentage change on every refresh. Click a sector to see each stock's percentage change and whether it rose, fell, or stayed flat. Click a stock in that list to open its price, volume, and RSI chart.
+
+### Check the morning watchlist
+
+From **Home** or the ☰ menu, open **Morning Watchlist**. It shows up to five bullish breakouts and five bearish breakdowns across the Nifty 500. The ranking uses official NSE cash archives for the completed signal session. When a security changes share basis, the watchlist can use adjusted reference history that matches the current NSE price basis. A setup requires that close to be above the prior 20-session high or below the prior 20-session low, with volume higher than the prior 20-session average. The existing scanner minimum close and volume also apply. The list ranks setups by relative volume, then by distance beyond the price level.
+
+Click **Refresh prices** or turn on **Refresh prices every 5 minutes** in the sidebar while the dashboard is open. The ranking uses the displayed completed signal session. On each refresh, **Status** shows whether the latest available price is above, at, or below the stock's breakout or breakdown level. The latest price uses the NSE close until a newer price is available from the quote feed. The price session is shown beside it, and data may be delayed. If fewer than five stocks qualify on either side, the list shows only the matches. Click a stock in either list to open its price, volume, and RSI chart. The price panel shades the buy or sell range and labels the target and invalidation levels from the same signal. Markers show the first reported daily bar after the signal that touches the range, reaches the target, or reaches invalidation. Hover to see the actual touch date on daily or weekly charts. If several levels were touched in one bar, their order is unknown.
+
+The buy or sell range extends **0.5 × ATR 14** from the signal level in the direction of the setup. The invalidation level sits **1 × ATR** on the opposite side. The exit target is **2R** from the far edge of the range, where **1R** is the distance from that edge to invalidation. These are paper-trade references based on the completed signal bar. On each refresh, **Range status** shows whether the latest available price is inside or past the range, has moved back to the other side of it, or is at or beyond the target or invalidation level. The status is color-coded for quick scanning, including green inside a buy range and blue inside a sell range. It reflects the current snapshot. The bearish sell range can help review an existing long position, and the downside target tracks the move.
+
+### Check a stock's RSI crossover
+
+In **Stock Strategy**, open **RSI Crossover** below the stock picker and select an NSE stock. Adjust the inclusive RSI 9 range from its default of **0–30**. The view shows whether EMA 3 crossed above or below WMA 21 on the latest completed daily bar and marks past crossovers inside the selected range. Both moving averages use RSI 9 as their input. A bullish crossover within range is shown as a momentum watch.
+
+Open **Backtest bullish crossover** to replay that stock's bullish signals in the selected RSI band. Compare 5-, 10-, and 20-session holding limits with and without completed weekly confirmation. This replay uses the same next-open entries, ATR stops, targets, and RSI exits as the Reclaim backtests. The summary and trade log update when you adjust the RSI band after a run.
+
+Choose **All Nifty 500** in **RSI Crossover** and click **Run Nifty 500 backtest** to run the same comparison across current constituents. This scope uses the same RSI range and updates the six comparisons when the range changes after a run. It ranks the holding periods by equal-weighted net return, reports pooled trade counts and win rates, and lists stocks excluded for unusable history.
+
+Both RSI Crossover backtest scopes let you adjust **Stop loss (× ATR)** and **Target (R)**. The default is **2 × ATR / 2R**, where **R** is the distance from entry to the initial stop. To compare the tighter target, leave the stop at **2**, set the target to **1.5**, and run the backtest. The dashboard compares both settings using the same history, RSI range, and costs.
+
+#### Sweep stop and target settings
+
+On **Home**, click **Open RSI Crossover Sweep**, or choose **RSI Crossover Sweep** from the ☰ menu. You can also reach the same backtest from **Stock Strategy → RSI Crossover → All Nifty 500 → Stop and target sweep**. Enter comma-separated stop distances in ATR multiples and target distances in multiples of initial risk (R). Choose one holding limit, a weekly filter, and the cost per side, then click **Run stop and target sweep**. The defaults test 42 combinations at 20 sessions with no weekly filter.
+
+Click **Run all 6 sweeps** to test those same stop and target pairs at 5, 10, and 20 sessions, with and without weekly confirmation. The summary shows the highest qualifying win rate and its settings for each group, along with how many pairs passed both return checks. Groups with no qualifying pairs have blank winner values.
+
+The sweep uses the current RSI 9 range and the same trade execution rules as the regular backtest. It keeps settings only when both equal-weighted net return and average net return per trade are positive after costs. It ranks those settings by pooled win rate, with higher equal-weighted net return breaking ties. Each result also shows trade count and average net return per trade.
+
+### Choose a strategy
+
+Open **Strategy Guide** from Home or the ☰ menu for a comparison of the scanners, when to check daily signals, and how to use the sweep before paper-testing. Use **RSI Crossover** for the EMA 3 / WMA 21 cross while RSI is still in your selected range. Use **Oversold Reclaim** when you want RSI to have already crossed above 30. Use **Hilega Milega RSI Reclaim** when you want RSI to have regained both averages above 50.
+
+### Scan for the 5-day RSI paper-test setup
+
+From **Home** or the ☰ menu, open **5-Day RSI Paper-Test Scanner** after **4 p.m. IST** and check the displayed signal session. The scanner checks all current Nifty 500 stocks for a bullish EMA 3 / WMA 21 crossover on RSI 9 with RSI between **0 and 30**, inclusive. The setup uses **no weekly filter**, a **5-trading-session maximum**, a **1.5 × signal-day ATR 14 stop**, and a **0.25R target**. Coverage details identify stocks whose data could not be checked for that session.
+
+Before the following session's open is available, the paper entry, stop, and target are estimates based on the signal close. Log the signal, then click **Refresh paper-test scan** after the next open to update those levels with the opening price when available. If you already have an open paper trade in that stock, skip the new entry. Use the stop, target, and RSI exit rules below with the five-session limit, counting the entry session as day 1.
+
+#### Worked example for the 5-day scanner
+
+A sample stock closes at **₹100** with **RSI 9 at 28** and **ATR 14 at ₹4**. Its fast RSI average has crossed above the slow average, so it qualifies. The scanner estimates a **₹94 stop** and a **₹101.50 target** from that close. If it opens at **₹101** the next session, refresh to see the paper entry of **₹101**, the **₹95 stop**, and the **₹102.50 target**. The stop distance is **₹6** (1.5 × ATR), so **0.25R is ₹1.50** above entry. A target exit at ₹102.50 makes about **₹1.30 net per share** at 0.10% cost per side.
+
+Open **Strategy Guide** in the dashboard for the full walkthrough and exit scenarios.
+
+### Paper-test the bullish RSI crossover
+
+Use a spreadsheet or a practice account to log simulated trades as new signals appear. The example below uses the regular single-stock backtest defaults. Keep the settings for your chosen setup fixed throughout the test. Use an **inclusive RSI 9 range of 0–30**, **no weekly filter**, a **20-trading-session maximum**, and **0.10% cost per side**. Track one open paper trade per stock.
+
+1. **Check after 4 p.m. IST.** Open **Stock Strategy → RSI Crossover**, select an NSE stock, and click **Refresh prices**. Confirm that **Signal session** shows the completed session you are checking.
+2. **Log the signal before the next open.** If the latest bar shows **Bullish momentum watch** and you have no open paper trade for that stock, record the ticker, signal date, RSI 9, and the signal day's ATR 14. Use the daily Wilder ATR 14 on the same price series. If there is no qualifying signal, skip the stock for that session.
+3. **Record the next trading session's open as the simulated entry.** Set initial risk to **2 × signal-day ATR 14**. Put the stop one initial-risk distance below entry and the target two initial-risk distances above entry. With a **₹100** open and **₹2** ATR, record a **₹96 stop** and **₹108 target**.
+4. **Check for an exit each session.** If RSI closed below both its EMA 3 and WMA 21 while the trade was open, exit at the next open. Otherwise, if the opening price gaps through the stop or target, use the opening price. If the daily high or low reaches either level, use that level. Count the stop first when the same daily bar touches both levels. Close any remaining trade at the end of the **20th trading session**, counting the entry session as day 1.
+5. **Record the result.** Calculate net P/L per share as `exit × 0.999 − entry × 1.001`. Record the exit reason and track closed trade count, win rate, and average net return as more trades close.
+
+| Ticker | Signal date | RSI 9 | ATR 14 | Entry date | Entry open | Stop | Target | Exit date | Exit price | Exit reason | Net P/L per share |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| | | | | | | | | | | | |
 
 ### Run the command-line scanner
 
@@ -236,7 +296,6 @@ The model line is optional. Market Desk uses `gpt-5.4-mini` by default. The `OPE
 If Market Desk still asks for a key, check the filename, section name, and quotes around the key. If the review is unavailable after the key is detected, check [OpenAI API billing](https://platform.openai.com/settings/organization/billing/overview) and confirm the configured model is available to your project.
 
 ### Scanner settings
-
 
 | Setting | Location | Default |
 | --- | --- | --- |

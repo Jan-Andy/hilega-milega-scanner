@@ -1,10 +1,19 @@
 import re
-from math import isfinite
 from dataclasses import dataclass
+from math import isfinite
 
 import pandas as pd
 
-from hm_scanner import BREAKOUT_SESSIONS, SMA_FAST_SESSIONS, compute_price_smas, wilder_rsi
+from hm_scanner import (
+    BREAKOUT_SESSIONS,
+    MIN_PRICE,
+    MIN_VOLUME,
+    SMA_FAST_SESSIONS,
+    breakout_reference,
+    compute_hm,
+    compute_price_smas,
+    wilder_rsi,
+)
 
 ATR_PERIOD = 14
 RSI_PERIOD = 14
@@ -129,6 +138,194 @@ def _sector_changes(pairs, sectors):
     return pd.DataFrame(rows)
 
 
+@dataclass(frozen=True)
+class WatchlistLevels:
+    session: pd.Timestamp
+    bullish: bool
+    low: float
+    high: float
+    invalidation: float
+    target: float
+
+
+@dataclass
+class MorningWatchlist:
+    session: pd.Timestamp | None
+    checked: int
+    bullish: pd.DataFrame
+    bearish: pd.DataFrame
+    levels: dict[str, WatchlistLevels]
+
+
+def morning_watchlist(market, as_of, *, quotes=None):
+    completed = {}
+    required = ("High", "Low", "Close", "Volume")
+    today = as_of.tz_convert("Asia/Kolkata").tz_localize(None).normalize()
+    for symbol, history in market.prices.items():
+        if not set(required).issubset(history.columns):
+            continue
+        if history.index.tz is not None:
+            history = history.tz_convert("Asia/Kolkata").tz_localize(None)
+        daily = completed_daily_history(history, as_of, required_columns=required)
+        if not daily.empty:
+            completed[symbol] = daily
+
+    session = max((daily.index[-1].normalize() for daily in completed.values()), default=None)
+    rows = {"Bullish": [], "Bearish": []}
+    levels = {}
+    checked = 0
+    for symbol, daily in completed.items():
+        if daily.index[-1].normalize() != session:
+            continue
+        reference = breakout_reference(daily)
+        if reference is None:
+            continue
+        high, average_volume = reference
+        low = daily["Low"].iloc[-BREAKOUT_SESSIONS - 1:-1].min()
+        close = daily["Close"].iloc[-1]
+        volume = daily["Volume"].iloc[-1]
+        checked += 1
+        if close < MIN_PRICE or volume < MIN_VOLUME or not 0 < average_volume < volume:
+            continue
+        if close > high > 0:
+            side, level = "Bullish", high
+        elif 0 < close < low:
+            side, level = "Bearish", low
+        else:
+            continue
+        price_session = session
+        latest_price = close
+        if quotes is not None and symbol in quotes.prices:
+            newer = quotes.prices[symbol]["Close"].dropna().sort_index()
+            if newer.index.tz is not None:
+                newer.index = newer.index.tz_convert("Asia/Kolkata").tz_localize(None)
+            dates = newer.index.normalize()
+            newer = newer.loc[(dates > session) & (dates <= today)]
+            if not newer.empty:
+                latest_price = newer.iloc[-1]
+                price_session = newer.index[-1].normalize()
+        position = "At"
+        if latest_price > level:
+            position = "Above"
+        elif latest_price < level:
+            position = "Below"
+        bullish = side == "Bullish"
+        level_type = "breakout" if bullish else "breakdown"
+        atr = average_true_range(daily).iloc[-1]
+        entry_edge, invalidation, target = _watchlist_trade_reference(level, atr, bullish=bullish)
+        stock = symbol.removesuffix(".NS")
+        price_range = "Unavailable"
+        if isfinite(entry_edge):
+            low, high = sorted((level, entry_edge))
+            levels[stock] = WatchlistLevels(session, bullish, low, high, invalidation, target)
+            price_range = f"₹{low:,.2f}–₹{high:,.2f}"
+        rows[side].append({
+            "Symbol": stock,
+            "Signal close": close,
+            "20-session level": level,
+            "Beyond level (%)": 100 * abs(close - level) / level,
+            "Relative volume": volume / average_volume,
+            "Latest price": latest_price,
+            "Status": f"{position} {level_type}",
+            "Reference range": price_range,
+            "Range status": _watchlist_range_status(
+                latest_price, level, entry_edge, invalidation, target, bullish=bullish,
+            ),
+            "Exit invalidation": invalidation,
+            "Exit target": target,
+            "Price session": price_session,
+        })
+
+    bullish = _rank_watchlist(rows["Bullish"])
+    bearish = _rank_watchlist(rows["Bearish"])
+    return MorningWatchlist(session, checked, bullish, bearish, levels)
+
+
+def _watchlist_trade_reference(level, atr, *, bullish):
+    direction = 1 if bullish else -1
+    entry_edge = level + direction * 0.5 * atr
+    invalidation = level - direction * atr
+    risk = abs(entry_edge - invalidation)
+    target = entry_edge + direction * 2 * risk
+    if not isfinite(atr) or atr <= 0 or min(entry_edge, invalidation, target) <= 0:
+        return (float("nan"),) * 3
+    return entry_edge, invalidation, target
+
+
+def _watchlist_range_status(price, level, entry_edge, invalidation, target, *, bullish):
+    if not isfinite(price) or price <= 0:
+        return "Price unavailable"
+    if not isfinite(entry_edge):
+        return "Range unavailable"
+
+    # Match the displayed rupee levels and compare in the direction of the setup.
+    direction = 1 if bullish else -1
+    price, level, entry_edge, invalidation, target = (
+        direction * round(value, 2) for value in (price, level, entry_edge, invalidation, target)
+    )
+    if price >= target:
+        return "Target reached"
+    if price <= invalidation:
+        return "Invalidation reached"
+
+    side = "buy" if bullish else "sell"
+    if price > entry_edge:
+        return f"Past {side} range"
+    if price >= level:
+        return f"Inside {side} range"
+    return "Below buy range" if bullish else "Above sell range"
+
+
+@dataclass(frozen=True)
+class WatchlistHit:
+    kind: str
+    session: pd.Timestamp
+    price: float
+
+
+def watchlist_hits(history, levels):
+    history = history.sort_index()
+    sessions = history.index
+    if sessions.tz is not None:
+        sessions = sessions.tz_convert("Asia/Kolkata").tz_localize(None)
+    bars = history.loc[sessions.normalize() > levels.session]
+    close = bars["Close"]
+    low = bars.get("Low", close).fillna(close).round(2)
+    high = bars.get("High", close).fillna(close).round(2)
+    opening = bars.get("Open", close).fillna(close)
+
+    in_range = high.ge(round(levels.low, 2)) & low.le(round(levels.high, 2))
+    target = round(levels.target, 2)
+    invalidation = round(levels.invalidation, 2)
+    target_hit = high.ge(target) if levels.bullish else low.le(target)
+    invalidation_hit = low.le(invalidation) if levels.bullish else high.ge(invalidation)
+
+    hits = []
+    entries = opening.loc[in_range]
+    if not entries.empty:
+        kind = "Buy range entered" if levels.bullish else "Sell range entered"
+        price = min(max(entries.iloc[0], levels.low), levels.high)
+        hits.append(WatchlistHit(kind, entries.index[0], price))
+    for kind, crossed, price in (
+        ("Target reached", target_hit, levels.target),
+        ("Invalidation reached", invalidation_hit, levels.invalidation),
+    ):
+        touched = bars.index[crossed]
+        if len(touched):
+            hits.append(WatchlistHit(kind, touched[0], price))
+    return hits
+
+
+def _rank_watchlist(rows):
+    if not rows:
+        return pd.DataFrame()
+    ranked = pd.DataFrame(rows).sort_values(
+        ["Relative volume", "Beyond level (%)", "Symbol"], ascending=[False, False, True],
+    ).head(5)
+    ranked.insert(0, "Rank", range(1, len(ranked) + 1))
+    return ranked
+
+
 def average_true_range(history):
     previous_close = history["Close"].shift()
     true_range = pd.concat([
@@ -149,6 +346,23 @@ def long_atr_levels(entry, signal_atr, stop_atr, target_r):
     if not 0 < stop < entry:
         return None
     return stop, entry + target_r * risk
+
+
+def stock_rsi_crossovers(close, lower, upper):
+    rsi, ema, wma = compute_hm(close)
+    spread = ema - wma
+    previous = spread.shift()
+    direction = pd.Series("Insufficient history", index=close.index)
+    direction.loc[spread.notna() & previous.notna()] = "No crossover"
+    direction.loc[(previous <= 0) & (spread > 0)] = "Bullish"
+    direction.loc[(previous >= 0) & (spread < 0)] = "Bearish"
+    return pd.DataFrame({
+        "RSI 9": rsi,
+        "EMA 3": ema,
+        "WMA 21": wma,
+        "Crossover": direction,
+        "RSI in range": rsi.between(lower, upper, inclusive="both"),
+    })
 
 
 def analyze_stock(history):
