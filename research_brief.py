@@ -148,7 +148,7 @@ def _brief_settings():
         st.warning(str(exc))
         return None
     if not api_key:
-        st.info("Add an OpenAI API key in ~/.market-desk/integrations.toml to enable AI reviews. See the README.")
+        st.info("Add an OpenAI API key in ~/.market-desk/integrations.toml to enable AI reviews. See the setup guide in `docs/ai.md`.")
         return None
     return api_key, model
 

@@ -139,7 +139,7 @@ def zerodha_holdings_view(store, chart_view):
     if settings is None:
         st.info(
             "Set up Kite Connect in ~/.market-desk/integrations.toml to enable holdings import. "
-            "See Zerodha holdings import in the README."
+            "See the setup guide in `docs/zerodha.md`."
         )
         return
 
