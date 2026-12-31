@@ -1,6 +1,6 @@
 """Detect price patterns on completed Nifty 500 candles."""
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -68,6 +68,7 @@ class PatternScan:
     current: int
     scanned: int
     total: int
+    close_sessions: dict[pd.Timestamp, pd.Timestamp] = field(default_factory=dict)
 
 
 def _daily_bars(history, as_of):
@@ -417,4 +418,8 @@ def _scan_pattern_histories(daily, calendar, total, as_of, interval, rules, patt
             matched_histories[symbol] = bars
 
     signals.sort(key=lambda signal: (-signal.date.value, signal.symbol, signal.pattern))
-    return PatternScan(signals, matched_histories, dates, current, scanned, total)
+    close_sessions = {}
+    if interval == "Weekly":
+        week_ends = calendar.to_series().resample("W-FRI").last()
+        close_sessions = week_ends.loc[list(dates)].to_dict()
+    return PatternScan(signals, matched_histories, dates, current, scanned, total, close_sessions)

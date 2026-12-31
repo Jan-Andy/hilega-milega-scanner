@@ -29,10 +29,18 @@ once, and chart range breaks share their family with the regular breakout
 or breakdown. Home displays stocks inside their planned entry range first
 among the two selected setups.
 
-On desktop, use the grouped sidebar to switch views or turn on **Refresh
-prices every 5 minutes**. Choose **Hide sidebar** for more chart space and
-**Show sidebar** in the header to restore it. On mobile, open **Menu** in
-the header to find the same navigation and refresh control.
+On desktop, use the grouped sidebar to switch views or set **Price
+refresh** to **Every 5 minutes** or **Every 15 minutes**. Choose **Hide
+sidebar** for more chart space and **Show sidebar** in the header to restore
+it. On mobile, open **Menu** in the header for the same controls. The setting
+applies while a supported page is open. For Chart Pattern Scanner,
+run a scan once to start refreshing those settings automatically.
+
+Signal timestamps refer to completed candles and use the regular NSE cash
+close at 15:30 IST. The app uses its existing 16:00 IST cutoff to accept the
+current daily candle. The NSE price and quote time columns show today's
+latest available exchange snapshot for Nifty 500 stocks. Blank quote fields
+mean no usable timestamped quote. A new quote does not create a new signal.
 
 Each card calculates a **planned entry range, stop loss, and target** from
 the completed-session snapshot when Home opens or refreshes. The plan uses
@@ -128,7 +136,7 @@ Both Reclaim scanners report weekly confirmation separately. Confirmation uses t
 
 From **Home** or the ☰ menu, open **Morning Watchlist**. It shows up to five bullish breakouts and five bearish breakdowns across the Nifty 500. The ranking uses official NSE cash archives for the completed signal session. When a security changes share basis, the watchlist can use adjusted reference history that matches the current NSE price basis. A setup requires that close to be above the prior 20-session high or below the prior 20-session low, with volume higher than the prior 20-session average. The existing scanner minimum close and volume also apply. The list ranks setups by relative volume, then by distance beyond the price level.
 
-Click **Refresh prices** or turn on **Refresh prices every 5 minutes** in the desktop sidebar or mobile **Menu** while the dashboard is open. The ranking uses the displayed completed signal session. On each refresh, **Status** shows whether the latest available price is above, at, or below the stock's breakout or breakdown level. The latest price uses the NSE close until a newer price is available from the quote feed. The price session is shown beside it, and data may be delayed. If fewer than five stocks qualify on either side, the list shows only the matches. Click a stock in either list to open its price, volume, and RSI chart. The price panel shades the buy or sell range and labels the target and invalidation levels from the same signal. Markers show the first reported daily bar after the signal that touches the range, reaches the target, or reaches invalidation. Hover to see the actual touch date on daily or weekly charts. If several levels were touched in one bar, their order is unknown.
+Click **Refresh prices** or set **Price refresh** to 5 or 15 minutes in the desktop sidebar or mobile **Menu** while the dashboard is open. The ranking uses the displayed completed signal session. On each refresh, **Status** shows whether the latest available price is above, at, or below the stock's breakout or breakdown level. The latest price uses the NSE close until a newer price is available from the quote feed. The price session is shown beside it, and data may be delayed. If fewer than five stocks qualify on either side, the list shows only the matches. Click a stock in either list to open its price, volume, and RSI chart. The price panel shades the buy or sell range and labels the target and invalidation levels from the same signal. Markers show the first reported daily bar after the signal that touches the range, reaches the target, or reaches invalidation. Hover to see the actual touch date on daily or weekly charts. If several levels were touched in one bar, their order is unknown.
 
 The buy or sell range extends **0.5 × ATR 14** from the signal level in the direction of the setup. The invalidation level sits **1 × ATR** on the opposite side. The exit target is **2R** from the far edge of the range, where **1R** is the distance from that edge to invalidation. These are paper-trade references based on the completed signal bar. On each refresh, **Range status** shows whether the latest available price is inside or past the range, has moved back to the other side of it, or is at or beyond the target or invalidation level. The status is color-coded for quick scanning, including green inside a buy range and blue inside a sell range. It reflects the current snapshot. The bearish sell range can help review an existing long position, and the downside target tracks the move.
 
@@ -331,9 +339,9 @@ weekly signal list changes. A fresh signal for the same stock is skipped
 if the earlier trade was open at the new entry. Completed trades move to
 **Tracked closed trades** with their realized net P/L.
 
-Click **Refresh Weekly Watchlist** after the close, or turn on **Refresh prices every
-5 minutes** in the desktop sidebar or mobile **Menu** while this page is open. Marks and exits use completed
-daily prices. If exit data is missing, the position remains tracked until
+Click **Refresh Weekly Watchlist** after the close, or set **Price refresh**
+to 5 or 15 minutes in the desktop sidebar or mobile **Menu** while this page
+is open. Marks and exits use completed daily prices. If exit data is missing, the position remains tracked until
 its outcome can be verified. The records live in the running instance's
 Market Desk SQLite database at `~/.market-desk/portfolio.sqlite3` and persist
 across local app restarts. A cloud deployment needs persistent storage for

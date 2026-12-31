@@ -60,10 +60,16 @@ from reclaim_backtest import (
     rsi_crossover_universe_backtest,
 )
 from listing_calendar import (
+    CURRENT_PRICE,
+    IPO_GAIN,
+    IPO_PRICE,
+    PRICE_AS_OF,
     NSE_IPO_PAGE,
     NSE_SECURITIES_PAGE,
+    listing_performance,
     load_ipo_issues,
     load_listed_equities,
+    load_listing_closes,
     recent_listings,
     upcoming_listings,
 )
@@ -86,7 +92,10 @@ from market_overview_backtest import (
 )
 from portfolio_view import LONG_TERM_HOLDINGS, portfolio_view
 from research_brief import ai_stock_brief_view, holding_stock_brief_data
-from strategy_display import signed_summary, strategy_badge, strategy_dataframe
+from strategy_display import (
+    QUOTE_PRICE, QUOTE_TIME, SIGNAL_CLOSE_TIME, nse_quote_fields, signal_close_label, signed_summary,
+    strategy_badge, strategy_dataframe, with_signal_times,
+)
 from zerodha_view import handle_zerodha_callback
 from stock_strategy import (
     RSI_PERIOD,
@@ -119,6 +128,7 @@ LISTING_CALENDAR = "New and Upcoming Listings"
 STRATEGY_GUIDE = "Strategy Guide"
 STOCK_HISTORY_YEARS = 3
 PRICE_REFRESH_SECONDS = 300
+PRICE_REFRESH_MINUTES = (0, 5, 15)
 DEFAULT_PRICE_HEIGHT = 330
 DEFAULT_RSI_HEIGHT = 180
 VOLUME_HEIGHT = 100
@@ -249,9 +259,33 @@ def rsi_crossover_sweep_results(as_of, cost, stops, targets, lower, upper, selec
     )
 
 
+def price_refresh_minutes():
+    return st.session_state.get("price_refresh_minutes", 5 if st.session_state.get("auto_refresh_prices") else 0)
+
+
 def enable_live_price_timer():
-    if st.session_state.get("auto_refresh_prices"):
-        st.set_page_config(run_every=PRICE_REFRESH_SECONDS)
+    minutes = price_refresh_minutes()
+    if minutes:
+        st.set_page_config(run_every=minutes * 60)
+
+
+def latest_signal_quotes():
+    checked = pd.Timestamp.now(tz="Asia/Kolkata")
+    quotes = None
+    if checked >= checked.normalize() + pd.Timedelta(hours=9, minutes=15):
+        try:
+            quotes = sector_quote_snapshot(checked.floor("5min"))
+        except (requests.RequestException, OSError, ValueError, KeyError):
+            st.caption("NSE quotes are unavailable. Showing available completed prices.")
+    # A quote fetched just after the request started can be newer than the initial clock reading.
+    return quotes, pd.Timestamp.now(tz="Asia/Kolkata")
+
+
+def signal_price_note():
+    st.caption(
+        "Signal close shows the regular NSE close (15:30 IST). The NSE quote time is the exchange-reported "
+        "timestamp for today's latest available price. A blank quote means no usable timestamped price."
+    )
 
 
 def chart_panel_heights():
@@ -461,26 +495,39 @@ def select_result(table_key, stock_key, symbols):
         st.session_state[stock_key] = symbols[row]
 
 
+def weekly_signal_session(history, completed_through):
+    last_week = history["Close"].resample("W-FRI").last().dropna().loc[:completed_through].index[-1]
+    return history.loc[:last_week].index[-1]
+
+
 def strategy_view(strategy, market, updated_at):
-    cached = st.session_state.get("strategy_results")
+    cached = st.session_state.get("completed_strategy_results")
     if cached is None or cached["updated_at"] != updated_at:
         cached = {"updated_at": updated_at, "tables": {}}
-        st.session_state.strategy_results = cached
+        st.session_state.completed_strategy_results = cached
     if strategy not in cached["tables"]:
-        prices = market.prices
-        completed_through = None
-        if strategy in RECLAIM_STRATEGIES:
-            prices = {
-                symbol: completed_daily_history(history, updated_at, required_columns=("Close", "Volume"))
-                for symbol, history in prices.items()
-            }
-            completed_through = completed_daily_cutoff(updated_at) - pd.Timedelta(days=1)
-        cached["tables"][strategy] = scan_strategy(prices, strategy, completed_through=completed_through)
-    results = cached["tables"][strategy]
+        prices = {
+            symbol: completed_daily_history(history, updated_at, required_columns=("Close", "Volume"))
+            for symbol, history in market.prices.items() if {"Close", "Volume"}.issubset(history.columns)
+        }
+        completed_through = completed_daily_cutoff(updated_at) - pd.Timedelta(days=1)
+        matches = scan_strategy(prices, strategy, completed_through=completed_through)
+        sessions = {}
+        for symbol in matches["Symbol"]:
+            history = prices[f"{symbol}.NS"]
+            sessions[symbol] = (
+                weekly_signal_session(history, completed_through) if strategy == WEEKLY_TREND else history.index[-1]
+            )
+        cached["tables"][strategy] = (matches.drop(columns="Session", errors="ignore"), sessions)
+    results, sessions = cached["tables"][strategy]
+    quotes, checked = latest_signal_quotes() if not results.empty else (None, None)
+    if checked is not None:
+        results = with_signal_times(results, results["Symbol"].map(sessions), quotes, checked_at=checked)
 
     stock_key = f"stock_{strategy}"
     st.subheader(strategy)
     st.caption(STRATEGY_DESCRIPTIONS[strategy])
+    signal_price_note()
     st.subheader(f"Matches · {len(results)}")
     if results.empty:
         st.info("No stocks matched this strategy in the latest scan. You can still look up a chart below.")
@@ -497,12 +544,14 @@ def strategy_view(strategy, market, updated_at):
             row_height=35,
             key=table_key,
             column_config={
-                "Close_INR": st.column_config.NumberColumn("Close (₹)", format="localized"),
+                "Close_INR": st.column_config.NumberColumn(
+                    "Daily close (₹)" if strategy == WEEKLY_TREND else "Signal price (₹)", format="localized",
+                ),
                 "Daily_RSI": "Daily RSI 9",
                 "Daily_EMA3": "Daily EMA 3",
                 "Daily_WMA21": "Daily WMA 21",
                 "Weekly_RSI": "Weekly RSI 9",
-                "Session": st.column_config.DateColumn("Signal session", format="DD MMM YYYY"),
+                QUOTE_PRICE: st.column_config.NumberColumn(format="%.2f"),
                 "Weekly_Confirmation": "Weekly confirmation",
                 "Breakout_Level": st.column_config.NumberColumn("Breakout level (₹)", format="localized"),
                 "Relative_Volume": st.column_config.NumberColumn("Volume vs 20-day avg", format="%.2f×"),
@@ -532,14 +581,13 @@ def strategy_view(strategy, market, updated_at):
 
     symbol = f"{stock}.NS"
     history = market.prices[symbol]
-    if strategy in RECLAIM_STRATEGIES:
-        history = completed_daily_history(history, updated_at, required_columns=("Close", "Volume"))
-        if history.empty:
-            st.info("No completed daily bars were available for this symbol.")
-            return
+    history = completed_daily_history(history, updated_at, required_columns=("Close", "Volume"))
+    if history.empty:
+        st.info("No completed daily bars were available for this symbol.")
+        return
     source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
     st.markdown(f"### {stock} · ₹{history['Close'].iloc[-1]:,.2f}")
-    st.caption(f"Latest session {history.index[-1]:%d %b %Y} · {source}")
+    st.caption(f"Latest completed close {signal_close_label(history.index[-1])} · {source}")
     st.button("Open in Stock Strategy", on_click=go_to, args=(STOCK_STRATEGY, stock))
     required_sessions = SMA_SLOW_SESSIONS + 1 if strategy == SMA_CROSSOVER else MIN_SESSIONS
     if len(history) < required_sessions:
@@ -578,6 +626,11 @@ def home_market_scan(as_of, _market):
         _market, as_of, STRATEGY_DESCRIPTIONS, use_exchange_fallback=True, include_histories=True,
     )
     candidates = rank_home_setups(overview, as_of)
+    trends = overview.groups[WEEKLY_TREND]
+    completed_through = completed_daily_cutoff(as_of) - pd.Timedelta(days=1)
+    trends["Session"] = trends["Symbol"].map(
+        lambda symbol: weekly_signal_session(overview.histories[f"{symbol}.NS"], completed_through)
+    )
     overview.histories.clear()
     return overview, candidates
 
@@ -608,7 +661,7 @@ def home_trade_setups():
         return overview, as_of
 
     st.caption(
-        f"Signal close {overview.session:%d %b %Y} · {overview.covered}/{overview.total} Nifty 500 stocks · "
+        f"Signal close {signal_close_label(overview.session)} (regular NSE close) · {overview.covered}/{overview.total} Nifty 500 stocks · "
         "Ranked by agreement across signal families, then daily relative volume."
     )
     checked_at = pd.Timestamp.now(tz="Asia/Kolkata")
@@ -637,7 +690,7 @@ def home_trade_setups():
             plan = candidate.plan
             source = (
                 f"NSE quote · {reading.timestamp:%d %b %H:%M:%S} IST"
-                if reading.is_quote else f"Completed close · {reading.timestamp:%d %b %Y}"
+                if reading.is_quote else f"Completed close · {signal_close_label(reading.timestamp)}"
             )
             with st.container(horizontal=True, key=f"home_setup_levels_{symbol}"):
                 st.metric("Latest price", f"₹{reading.price:,.2f}", width="content")
@@ -731,13 +784,15 @@ def market_navigation_links(active_page, surface):
                             chart_tab = "Scanner"
                         go_to(destination, chart_tab=chart_tab)
                         st.rerun()
-        refresh = st.session_state.get("auto_refresh_prices", False)
-        requested = st.toggle(
-            "Refresh prices every 5 minutes", value=refresh, key=f"market_{surface}_price_refresh_{refresh}",
-            help="Refreshes Home and supported market and paper-trade views while they are open.",
+        refresh = price_refresh_minutes()
+        requested = st.selectbox(
+            "Price refresh", PRICE_REFRESH_MINUTES, index=PRICE_REFRESH_MINUTES.index(refresh),
+            format_func=lambda minutes: f"Every {minutes} minutes" if minutes else "Off",
+            key=f"market_{surface}_price_refresh_{refresh}",
+            help="Refreshes supported price and signal pages while open. Signal rules use completed candles.",
         )
         if requested != refresh:
-            st.session_state["auto_refresh_prices"] = requested
+            st.session_state["price_refresh_minutes"] = requested
             st.rerun()
 
 
@@ -811,7 +866,7 @@ def all_strategies_view(result, as_of):
             return
 
         st.caption(
-            f"Signal session {result.session:%d %b %Y} · {result.covered}/{result.total} symbols on that session "
+            f"Signal close {signal_close_label(result.session)} (regular NSE close) · {result.covered}/{result.total} symbols on that session "
             f"· Price snapshot {as_of:%d %b %Y, %H:%M} IST. Each strategy applies its own history and volume rules."
         )
         if result.missing or result.off_session or result.recovered:
@@ -828,6 +883,8 @@ def all_strategies_view(result, as_of):
             "20 sessions. Daily Crossover and Daily + Weekly count as one family. Weekly Trend is shown with the "
             "grouped matches. Stocks with opposing signals appear in the groups."
         )
+        quotes, checked = latest_signal_quotes()
+        signal_price_note()
         buy, sell = st.columns(2)
         for box, label, ranked in (
             (buy, f"Top {TOP_LIMIT} buy setups", result.top_buys),
@@ -839,8 +896,10 @@ def all_strategies_view(result, as_of):
                     st.info("No qualifying setups on this session.")
                 else:
                     strategy_dataframe(
-                        ranked, hide_index=True, width="stretch",
+                        with_signal_times(ranked, pd.Series(result.session, index=ranked.index), quotes, checked_at=checked),
+                        hide_index=True, width="stretch",
                         column_config={
+                            QUOTE_PRICE: st.column_config.NumberColumn(format="%.2f"),
                             "Close (₹)": st.column_config.NumberColumn(
                                 format="%.2f", help="Closing price on the signal session, before any simulated entry.",
                             ),
@@ -864,7 +923,14 @@ def all_strategies_view(result, as_of):
                 if matches.empty:
                     st.caption("No matches on this session.")
                 else:
-                    strategy_dataframe(matches, hide_index=True, width="stretch")
+                    sessions = matches.get("Session", pd.Series(result.session, index=matches.index))
+                    rows = with_signal_times(
+                        matches.drop(columns="Session", errors="ignore"), sessions, quotes, checked_at=checked,
+                    )
+                    strategy_dataframe(
+                        rows, hide_index=True, width="stretch",
+                        column_config={QUOTE_PRICE: st.column_config.NumberColumn(format="%.2f")},
+                    )
 
 
 def top_setups_backtest_view():
@@ -1174,26 +1240,51 @@ def ipo_issue_snapshot():
     return load_ipo_issues()
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def listing_close_snapshot(cutoff):
+    return load_listing_closes(cutoff)
+
+
 def listing_calendar_view():
-    today = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
-    listed, upcoming = st.columns(2)
+    as_of = pd.Timestamp.now(tz="Asia/Kolkata")
+    today = as_of.tz_localize(None).normalize()
+    listed, upcoming = st.columns([3, 2])
     equities, missing_segments = listed_equity_snapshot()
     recent = recent_listings(equities, today)
+    feeds, missing_feeds = ipo_issue_snapshot()
     with listed, st.container(border=True):
         st.markdown("#### Newly listed · last 2 years")
         st.caption(f"{len(recent)} NSE equities · {(today - pd.DateOffset(years=2)):%d %b %Y} to {today:%d %b %Y}")
         if missing_segments:
             st.warning(f"Listing data unavailable for {', '.join(missing_segments)}.")
         if not recent.empty:
-            st.dataframe(
-                recent, width="stretch", height=240, hide_index=True,
-                column_config={"Listed on": st.column_config.DateColumn(format="DD MMM YYYY")},
+            closes = listing_close_snapshot(completed_daily_cutoff(as_of))
+            quotes, checked = latest_signal_quotes()
+            quote_prices, quote_times = nse_quote_fields(recent["Symbol"], quotes, checked)
+            rows = listing_performance(recent, feeds.get("Issue closed", []), closes, quote_prices, quote_times)
+            st.caption(
+                f"IPO price available for {rows[IPO_PRICE].count()}/{len(rows)} listings. "
+                "Current price uses today's NSE quote where available, or the latest NSE close from the past week."
+            )
+            strategy_dataframe(
+                rows, width="stretch", height=320, hide_index=True,
+                column_config={
+                    "Listed on": st.column_config.DateColumn(format="DD MMM YYYY"),
+                    IPO_PRICE: st.column_config.NumberColumn(
+                        format="%.2f", help="Final NSE IPO issue price per share. Blank when no matching IPO price is published.",
+                    ),
+                    CURRENT_PRICE: st.column_config.NumberColumn(format="%.2f"),
+                    IPO_GAIN: st.column_config.NumberColumn(
+                        format="%+.2f%%",
+                        help="(Current price − IPO price) ÷ IPO price × 100. Excludes dividends, splits, and bonuses.",
+                    ),
+                    PRICE_AS_OF: st.column_config.TextColumn(help="NSE quote timestamp in IST or the completed session date."),
+                },
             )
         st.markdown(f"[NSE securities lists]({NSE_SECURITIES_PAGE})")
 
     with upcoming, st.container(border=True):
         st.markdown("#### Upcoming listings")
-        feeds, missing_feeds = ipo_issue_snapshot()
         calendar = upcoming_listings(feeds, set(equities["Symbol"]), today)
         pending = int(calendar["Listing date"].isna().sum())
         if missing_feeds:
@@ -1494,6 +1585,7 @@ def show_stock_strategy_tab(lookup, view, *, rsi_range=RSI_CROSSOVER_RANGE):
         symbol = parse_nse_symbol(lookup)
         if st.button("Refresh prices", key="refresh_stock_prices"):
             stock_snapshot.clear(symbol)
+            sector_quote_snapshot.clear()
         with st.spinner(f"Loading {symbol.removesuffix('.NS')}…"):
             market, updated = stock_snapshot(symbol)
     except (requests.RequestException, ValueError, KeyError) as exc:
@@ -1514,7 +1606,20 @@ def show_stock_strategy_tab(lookup, view, *, rsi_range=RSI_CROSSOVER_RANGE):
 
     source = "NSE" if symbol in market.nse_fallbacks else "Yahoo Finance"
     st.subheader(symbol.removesuffix(".NS"))
-    st.caption(f"Signal session {history.index[-1]:%d %b %Y} · {source} · Data loaded {updated:%H:%M:%S} IST")
+    st.caption(
+        f"Signal close {signal_close_label(history.index[-1])} (regular NSE close) · {source} "
+        f"· Data loaded {updated:%H:%M:%S} IST"
+    )
+    if view in ("Signals", "RSI Crossover"):
+        quotes, checked = latest_signal_quotes()
+        rows = with_signal_times(
+            pd.DataFrame({"Symbol": [symbol]}), pd.Series([history.index[-1]]), quotes, checked_at=checked,
+        )
+        price, reported = rows.loc[0, [QUOTE_PRICE, QUOTE_TIME]]
+        if pd.notna(price):
+            st.caption(f"Latest NSE price ₹{price:,.2f} · Quote {reported} IST")
+        else:
+            st.caption("No timestamped NSE quote for this stock today. Live quote coverage is Nifty 500.")
     if view == "RSI Crossover":
         stock_rsi_crossover_view(symbol, history, *rsi_range)
         enable_live_price_timer()
@@ -1556,9 +1661,10 @@ def stock_signals_view(symbol, history, analysis):
         st.caption("No signals fired in the available history.")
     else:
         strategy_dataframe(
-            analysis.events.iloc[::-1].head(30), width="stretch", hide_index=True,
+            analysis.events.iloc[::-1].head(30).assign(
+                **{SIGNAL_CLOSE_TIME: analysis.events["Session"].map(signal_close_label)},
+            ).drop(columns="Session"), width="stretch", hide_index=True,
             column_config={
-                "Session": st.column_config.DateColumn("Session", format="DD MMM YYYY"),
                 "Close": st.column_config.NumberColumn("Close (₹)", format="%.2f"),
                 "Stop": st.column_config.NumberColumn("Stop (₹)", format="%.2f"),
                 "Target": st.column_config.NumberColumn("Target (₹)", format="%.2f"),
@@ -1597,6 +1703,7 @@ def rsi_sweep_page():
 
 def paper_test_scanner_view():
     st.title(PAPER_TEST)
+    enable_live_price_timer()
     lower, upper = PAPER_TEST_RSI_RANGE
     st.caption(
         f"All Nifty 500 · Bullish EMA 3 / WMA 21 crossover of RSI 9 · RSI {lower}–{upper} · "
@@ -1607,6 +1714,7 @@ def paper_test_scanner_view():
              "If you already have an open paper trade in a stock, skip a new entry.")
     if st.button("Refresh paper-test scan", type="primary"):
         reclaim_universe_history.clear()
+        sector_quote_snapshot.clear()
 
     try:
         with st.spinner("Checking the latest completed session across the Nifty 500…"):
@@ -1617,7 +1725,7 @@ def paper_test_scanner_view():
         return
 
     if result.last_session is not None:
-        st.subheader(f"Signal session · {result.last_session:%d %b %Y}")
+        st.subheader(f"Signal close · {signal_close_label(result.last_session)}")
         st.caption(f"Data checked at {as_of:%d %b %Y, %H:%M} IST")
     universe_coverage_view(result)
     if not result.eligible:
@@ -1630,9 +1738,15 @@ def paper_test_scanner_view():
     st.subheader(f"Latest signals · {len(result.signals)}")
     st.caption("Before the next open is available, prices use the signal close as an estimate. "
                "Refresh after the next open to update the paper entry, stop, and target using the published opening price.")
+    quotes, checked = latest_signal_quotes()
+    signal_price_note()
+    rows = with_signal_times(
+        result.signals, pd.Series(result.last_session, index=result.signals.index), quotes, checked_at=checked,
+    )
     strategy_dataframe(
-        result.signals, default_signal="Buy", width="stretch", hide_index=True,
+        rows, default_signal="Buy", width="stretch", hide_index=True,
         column_config={
+            QUOTE_PRICE: st.column_config.NumberColumn(format="%.2f"),
             "Entry session": st.column_config.DateColumn(format="DD MMM YYYY"),
             **{
                 column: st.column_config.NumberColumn(format="%.2f")
@@ -1645,7 +1759,7 @@ def paper_test_scanner_view():
 def morning_watchlist_view():
     st.title(MORNING_WATCHLIST)
     st.write("Open this page in the morning for setups from the last completed session. "
-             "Use **Refresh prices** or turn on **Refresh prices every 5 minutes** in the left menu.")
+             "Use **Refresh prices** or set **Price refresh** to 5 or 15 minutes in the left menu.")
     st.caption(
         f"Strategy: close beyond the prior {BREAKOUT_SESSIONS}-session high or low on above-average volume. "
         f"Minimum ₹{MIN_PRICE:g} close and {MIN_VOLUME:,} shares traded on the signal day. "
@@ -1674,7 +1788,7 @@ def morning_watchlist_view():
     result = morning_watchlist(market, as_of, quotes=quotes)
     total = len(market.prices) + len(market.missing)
     if result.session is not None:
-        st.subheader(f"Signal session · {result.session:%d %b %Y}")
+        st.subheader(f"Signal close · {signal_close_label(result.session)}")
     st.caption(
         f"History downloaded for {len(market.prices)}/{total} stocks · {result.checked} checked on the signal session · "
         f"Data fetched {as_of:%d %b %Y, %H:%M:%S} IST"
@@ -1711,12 +1825,13 @@ For a **₹100** breakout level and **₹4 ATR**, the buy range is **₹100–�
         inactive = selected is not None and selected not in symbols
         table_key = f"morning_watchlist_{side}_{result.session:%Y%m%d}_{hash(tuple(symbols))}_{inactive}"
         strategy_dataframe(
-            ranked,
+            ranked.assign(**{SIGNAL_CLOSE_TIME: signal_close_label(result.session)}),
             width="stretch", hide_index=True, key=table_key, selection_mode="single-cell",
             on_select=lambda table_key=table_key, symbols=symbols: select_result(table_key, chart_key, symbols),
             column_order=[
                 "Rank", "Symbol", "Latest price", "Range status", "Reference range", "Exit invalidation",
-                "Exit target", "20-session level", "Status", "Signal close", "Relative volume", "Beyond level (%)",
+                "Exit target", "20-session level", "Status", "Signal close", SIGNAL_CLOSE_TIME,
+                "Relative volume", "Beyond level (%)",
                 "Price session",
             ],
             column_config={
@@ -1787,10 +1902,11 @@ def stock_rsi_crossover_view(symbol, history, lower, upper):
         st.caption(f"No completed daily crossovers in the {lower}–{upper} range.")
         return
     strategy_dataframe(
-        matches.drop(columns="RSI in range").rename_axis("Session").reset_index().iloc[::-1].head(20),
+        matches.drop(columns="RSI in range").assign(
+            **{SIGNAL_CLOSE_TIME: matches.index.map(signal_close_label)},
+        ).iloc[::-1].head(20),
         width="stretch", hide_index=True,
         column_config={
-            "Session": st.column_config.DateColumn("Session", format="DD MMM YYYY"),
             **{name: st.column_config.NumberColumn(name, format="%.2f") for name in ("RSI 9", "EMA 3", "WMA 21")},
         },
     )
@@ -2288,6 +2404,7 @@ def main():
     if strategy == LISTING_CALENDAR:
         st.title(LISTING_CALENDAR)
         listing_calendar_view()
+        enable_live_price_timer()
         return
     if strategy == PORTFOLIO:
         portfolio_view(long_term_stock_chart, broker_chart_view=zerodha_holding_chart)
@@ -2318,7 +2435,8 @@ def main():
         )
         if scan_tab.open:
             with scan_tab:
-                chart_pattern_view(market_snapshot, stock_picker)
+                enable_live_price_timer()
+                chart_pattern_view(market_snapshot, stock_picker, latest_signal_quotes, price_refresh_minutes())
         if sweep_tab.open:
             with sweep_tab:
                 weekly_pattern_sweep_view(reclaim_universe_history, sweep_multipliers)
@@ -2356,6 +2474,7 @@ def market_scan_view(strategy):
     with actions:
         if st.button("Refresh prices", width="stretch"):
             market_snapshot.clear()
+            sector_quote_snapshot.clear()
 
     st.caption(f"{SCAN_UNIVERSE} · Minimum ₹{MIN_PRICE} close · {MIN_VOLUME:,} daily volume · {MIN_SESSIONS} sessions")
     try:

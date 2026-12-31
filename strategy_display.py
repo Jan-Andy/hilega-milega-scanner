@@ -35,6 +35,36 @@ _STATUS_COLORS = {
     }.items()
     for value in values
 }
+SIGNAL_CLOSE_TIME = "Signal close (IST)"
+QUOTE_PRICE = "NSE price (₹)"
+QUOTE_TIME = "NSE quote time (IST)"
+
+
+def signal_close_label(session):
+    if pd.isna(session):
+        return None
+    return f"{pd.Timestamp(session):%d %b %Y}, 15:30 IST"
+
+
+def with_signal_times(frame, sessions, quotes=None, *, checked_at=None):
+    rows = frame.assign(**{SIGNAL_CLOSE_TIME: sessions.map(signal_close_label)})
+    if checked_at is None:
+        return rows
+    prices, times = nse_quote_fields(rows["Symbol"], quotes, checked_at)
+    return rows.assign(**{QUOTE_PRICE: prices, QUOTE_TIME: times})
+
+
+def nse_quote_fields(symbols, quotes, checked_at):
+    if quotes is None or quotes.quote_times is None:
+        return pd.Series(float("nan"), index=symbols.index), pd.Series(None, index=symbols.index, dtype="object")
+    tickers = symbols.str.removesuffix(".NS") + ".NS"
+    times = quotes.quote_times.reindex(tickers).set_axis(symbols.index).dt.tz_convert("Asia/Kolkata")
+    prices = quotes.prices["lastPrice"].reindex(tickers).set_axis(symbols.index)
+    valid = times.dt.normalize().eq(checked_at.normalize()) & times.le(checked_at)
+    valid &= prices.gt(0) & prices.lt(float("inf"))
+    return prices.where(valid), times.where(valid).dt.strftime("%d %b %Y, %H:%M:%S")
+
+
 _STATUS_COLUMNS = {
     "Signal", "Side", "Status", "Crossover", "Weekly confirmation", "Weekly_Confirmation",
     "Weekly status", "Range status", "Exit type", "Exit reason", "Entry basis", "Plan", "Price status", "Move",
@@ -63,7 +93,7 @@ def style_strategy_frame(frame):
     signed_columns = []
     for column in frame.columns:
         label = str(column).split(" · ", 1)[0].casefold()
-        if "p/l" in label or label.endswith("net return") or label in {"change", "change (%)", "return", "return (%)"}:
+        if "p/l" in label or label.endswith("net return") or label in {"change", "change (%)", "gain (%)", "return", "return (%)"}:
             signed_columns.append(column)
     if frame.empty or not (status_columns or signed_columns) or frame.size > pd.get_option("styler.render.max_elements"):
         return frame

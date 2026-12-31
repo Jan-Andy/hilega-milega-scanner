@@ -20,12 +20,16 @@ from chart_patterns import (
 )
 from market_overview_backtest import WeeklySwingSettings
 from portfolio import PortfolioStore
-from strategy_display import signed_summary, strategy_dataframe
+from strategy_display import (
+    QUOTE_PRICE, SIGNAL_CLOSE_TIME, signal_close_label, signed_summary, strategy_dataframe, with_signal_times,
+)
 
 CHART_PATTERNS = "Chart Pattern Scanner"
 STOCK_KEY = "pattern_chart_stock"
 SIGNAL_KEY = "pattern_chart_signal"
-SCAN_KEY = "pattern_scan"
+SCAN_KEY = "pattern_scan_with_close_times"
+SCAN_SETTINGS_KEY = "pattern_scan_settings"
+SCAN_ATTEMPT_KEY = "pattern_scan_attempt"
 BUY_COLOR = "#047857"
 SELL_COLOR = "#b91c1c"
 
@@ -127,7 +131,7 @@ def _reset_signal():
     st.session_state.pop(SIGNAL_KEY, None)
 
 
-def chart_pattern_view(market_snapshot, stock_picker):
+def chart_pattern_view(market_snapshot, stock_picker, latest_signal_quotes, refresh_minutes):
     st.caption("Scan the Nifty 500 for confirmed chart patterns, then select a row to review the candles and signal.")
     with st.form("pattern_scan_form", border=True):
         first, second, third = st.columns(3)
@@ -149,23 +153,36 @@ def chart_pattern_view(market_snapshot, stock_picker):
                                         help="Prior candles used for range levels, failed breaks, triangle and shoulder pivots, and average volume.")
         submitted = st.form_submit_button("Scan Nifty 500", type="primary")
 
+    if submitted and not patterns:
+        st.warning("Select at least one pattern.")
+        return
     if submitted:
-        if not patterns:
-            st.warning("Select at least one pattern.")
+        st.session_state[SCAN_SETTINGS_KEY] = (
+            interval, PatternRules(pivot, tolerance, range_bars, volume_ratio), tuple(patterns), recent,
+        )
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    last_attempt = st.session_state.get(SCAN_ATTEMPT_KEY)
+    refresh_due = (
+        refresh_minutes and last_attempt is not None
+        and now - last_attempt >= pd.Timedelta(minutes=refresh_minutes)
+    )
+    settings = st.session_state.get(SCAN_SETTINGS_KEY)
+    if settings is not None and (submitted or refresh_due):
+        interval, rules, patterns, recent = settings
+        st.session_state[SCAN_ATTEMPT_KEY] = now
+        try:
+            with st.spinner("Checking completed candles across the Nifty 500…"):
+                market, as_of = market_snapshot("NIFTY500")
+                scan = scan_chart_patterns(
+                    market, as_of, interval, rules, patterns, recent, exchange_fallback=True,
+                )
+        except (requests.RequestException, ValueError, KeyError) as error:
+            st.error(f"The scan could not load the market history. {error}")
         else:
-            try:
-                with st.spinner("Checking completed candles across the Nifty 500…"):
-                    market, as_of = market_snapshot("NIFTY500")
-                    rules = PatternRules(pivot, tolerance, range_bars, volume_ratio)
-                    scan = scan_chart_patterns(
-                        market, as_of, interval, rules, tuple(patterns), recent, exchange_fallback=True,
-                    )
-            except (requests.RequestException, ValueError, KeyError) as error:
-                st.error(f"The scan could not load the market history. {error}")
-            else:
-                scan_number = st.session_state.get("pattern_scan_number", 0) + 1
-                st.session_state["pattern_scan_number"] = scan_number
-                st.session_state[SCAN_KEY] = (scan, interval, as_of, scan_number)
+            scan_number = st.session_state.get("pattern_scan_number", 0) + 1
+            st.session_state["pattern_scan_number"] = scan_number
+            st.session_state[SCAN_KEY] = (scan, interval, as_of, scan_number)
+            if submitted:
                 st.session_state.pop(STOCK_KEY, None)
                 _reset_signal()
 
@@ -194,16 +211,20 @@ def chart_pattern_view(market_snapshot, stock_picker):
         return
     rows = pd.DataFrame([
         {"Symbol": signal.symbol.removesuffix(".NS"), "Pattern": signal.pattern, "Signal": signal.side,
-         "Signal date": signal.date.date(), "Close (₹)": signal.close, "Confirmation level (₹)": signal.level,
+         "Close (₹)": signal.close, "Confirmation level (₹)": signal.level,
          "Relative volume (×)": signal.volume_ratio}
         for signal in matches
     ])
+    quotes, checked = latest_signal_quotes()
+    sessions = pd.Series([scan.close_sessions.get(signal.date, signal.date) for signal in matches], index=rows.index)
+    rows = with_signal_times(rows, sessions, quotes, checked_at=checked)
+    st.caption("Signal times use the regular NSE close. NSE quote times come from the exchange and can be delayed.")
     table_key = f"pattern_matches_{scan_number}_{side}"
     strategy_dataframe(
         rows, hide_index=True, width="stretch", key=table_key,
         selection_mode="single-cell", on_select=lambda: _select_signal(table_key, matches),
         column_config={column: st.column_config.NumberColumn(format="%.2f")
-                       for column in ("Close (₹)", "Confirmation level (₹)", "Relative volume (×)")},
+                       for column in ("Close (₹)", "Confirmation level (₹)", "Relative volume (×)", QUOTE_PRICE)},
     )
     st.subheader("Verify the chart")
     symbol = stock_picker(
@@ -386,6 +407,7 @@ def _tracked_failed_breakdowns(tracked):
         st.info("No Failed Breakdown entries have been recorded yet.")
         return
 
+    tracked = tracked.assign(**{SIGNAL_CLOSE_TIME: tracked["Signal session"].map(signal_close_label)})
     active = tracked.loc[tracked["Exit session"].isna()]
     closed = tracked.loc[tracked["Exit session"].notna()]
     open_metric, realized_metric = st.columns(2)
@@ -393,7 +415,7 @@ def _tracked_failed_breakdowns(tracked):
         signed_summary(f"Estimated P/L for {len(active)} open trades", active[OPEN_PNL].sum())
     with realized_metric:
         signed_summary(f"Realized P/L for {len(closed)} closed trades", closed[REALIZED_PNL].sum())
-    columns = ["Symbol", "Status", "Signal session", "Entry session", "Next-open entry (₹)", "Shares",
+    columns = ["Symbol", "Status", SIGNAL_CLOSE_TIME, "Entry session", "Next-open entry (₹)", "Shares",
                "Stop loss (₹)", "Target (₹)"]
     if not active.empty:
         _weekly_paper_table(active, [*columns, MARK_PRICE, OPEN_PNL])
@@ -461,7 +483,7 @@ def weekly_pattern_watchlist_view(load_history, load_stock_history):
             _tracked_failed_breakdowns(watchlist.tracked)
         return
 
-    st.subheader(f"Signal session · {watchlist.signal_session:%d %b %Y}")
+    st.subheader(f"Signal close · {signal_close_label(watchlist.signal_session)}")
     next_open = (
         f"Next market session {watchlist.next_session:%d %b %Y}"
         if watchlist.next_session is not None else "Awaiting the next market session"
@@ -496,8 +518,9 @@ def weekly_pattern_watchlist_view(load_history, load_stock_history):
             signed_summary("Realized net P/L", rows[REALIZED_PNL].sum())
         with estimated:
             signed_summary("Estimated open P/L", rows[OPEN_PNL].sum())
+        rows = rows.assign(**{SIGNAL_CLOSE_TIME: signal_close_label(watchlist.signal_session)})
         columns = [
-            "Symbol", "Status", "Next-open entry (₹)", "Shares", "Stop loss (₹)", "Target (₹)",
+            "Symbol", SIGNAL_CLOSE_TIME, "Status", "Next-open entry (₹)", "Shares", "Stop loss (₹)", "Target (₹)",
             REALIZED_PNL, OPEN_PNL, "Exit session", "Exit price (₹)", MARK_PRICE,
             "Entry basis", "Plan entry (₹)", "ATR 14 (₹)", "Confirmation level (₹)", "Signal close (₹)",
         ]

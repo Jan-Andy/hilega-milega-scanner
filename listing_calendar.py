@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pandas as pd
 import requests
 
-from hm_scanner import NSE_EQUITY_CSV, USER_AGENT, read_listings_csv
+from hm_scanner import NSE_EQUITY_CSV, USER_AGENT, nse_cash_session, read_listings_csv
 
 NSE_SECURITIES_PAGE = "https://www.nseindia.in/static/market-data/securities-available-for-trading"
 NSE_IPO_PAGE = "https://www.nseindia.in/market-data/all-upcoming-issues-ipo"
@@ -12,20 +14,28 @@ IPO_FEEDS = {
     "Issue open": "ipo-current-issue",
     "Issue closed": "public-past-issues",
 }
-EQUITY_COLUMNS = ["Symbol", "Company", "Segment", "Listed on"]
+EQUITY_COLUMNS = ["Symbol", "Company", "Segment", "Listed on", "Series", "ISIN"]
+IPO_PRICE = "IPO price (₹)"
+CURRENT_PRICE = "Current price (₹)"
+IPO_GAIN = "Gain (%)"
+PRICE_AS_OF = "Price as of"
+SERIES_FAMILY = {"BE": "EQ", "BZ": "EQ", "ST": "SM"}
 UPCOMING_COLUMNS = ["Symbol", "Company", "Segment", "Listing date", "Issue closes", "Status"]
 
 
 def load_listed_equities():
     frames = []
     unavailable = []
-    for segment, url, company, date, date_format in (
-        ("Mainboard", NSE_EQUITY_CSV, "NAME OF COMPANY", "DATE OF LISTING", "%d-%b-%Y"),
-        ("SME", NSE_SME_CSV, "NAME_OF_COMPANY", "DATE_OF_LISTING", "%d-%b-%y"),
+    for segment, url, company, date, isin, date_format in (
+        ("Mainboard", NSE_EQUITY_CSV, "NAME OF COMPANY", "DATE OF LISTING", "ISIN NUMBER", "%d-%b-%Y"),
+        ("SME", NSE_SME_CSV, "NAME_OF_COMPANY", "DATE_OF_LISTING", "ISIN_NUMBER", "%d-%b-%y"),
     ):
         try:
-            data = read_listings_csv(url)[["SYMBOL", company, date]].rename(
-                columns={"SYMBOL": "Symbol", company: "Company", date: "Listed on"},
+            data = read_listings_csv(url)[["SYMBOL", company, date, "SERIES", isin]].rename(
+                columns={
+                    "SYMBOL": "Symbol", company: "Company", date: "Listed on",
+                    "SERIES": "Series", isin: "ISIN",
+                },
             )
         except (requests.RequestException, ValueError, KeyError):
             unavailable.append(segment)
@@ -35,6 +45,8 @@ def load_listed_equities():
         data["Company"] = data["Company"].str.strip()
         data["Listed on"] = pd.to_datetime(data["Listed on"], format=date_format, errors="coerce")
         data["Segment"] = segment
+        for column in ("Series", "ISIN"):
+            data[column] = data[column].str.strip().str.upper()
         data = data.dropna(subset=["Symbol", "Company", "Listed on"])
         frames.append(data.loc[data["Symbol"].ne("") & data["Company"].ne(""), EQUITY_COLUMNS])
     equities = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=EQUITY_COLUMNS)
@@ -61,6 +73,58 @@ def load_ipo_issues():
         except (requests.RequestException, ValueError):
             unavailable.append(status)
     return feeds, unavailable
+
+
+def load_listing_closes(cutoff):
+    def load(date):
+        try:
+            return nse_cash_session(date)
+        except (requests.RequestException, ValueError, KeyError):
+            return None
+
+    dates = pd.date_range(end=cutoff - pd.Timedelta(days=1), periods=7)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        sessions = [session for session in pool.map(load, dates) if session is not None]
+    if not sessions:
+        return pd.DataFrame(columns=["Symbol", "Series", "ISIN", "Close", "Date"])
+    return pd.concat(sessions, ignore_index=True).rename(columns={"TckrSymb": "Symbol", "SctySrs": "Series"})
+
+
+def listing_performance(recent, issues, closes, quote_prices, quote_times):
+    issue_columns = ["symbol", "securityType", "listingDate", "issuePrice"]
+    offers = pd.DataFrame(issues, columns=issue_columns)
+    offers = offers.loc[offers["securityType"].isin(["Equity", "SME"])].copy()
+    offers["Symbol"] = offers["symbol"].str.strip().str.upper().astype("string")
+    offers["Listed on"] = pd.to_datetime(offers["listingDate"], format="%d-%b-%Y", errors="coerce")
+    offers[IPO_PRICE] = pd.to_numeric(
+        offers["issuePrice"].astype("string").str.strip().str.replace(",", "", regex=False), errors="coerce",
+    )
+    # Avoid choosing a price if NSE returns conflicting records for one listing.
+    offers = offers.loc[offers[IPO_PRICE].gt(0) & offers[IPO_PRICE].lt(float("inf"))]
+    offers = offers.dropna(subset=["Symbol", "Listed on"]).drop_duplicates(["Symbol", "Listed on", IPO_PRICE])
+    offers = offers.drop_duplicates(["Symbol", "Listed on"], keep=False)
+    rows = recent.merge(offers[["Symbol", "Listed on", IPO_PRICE]], on=["Symbol", "Listed on"], how="left")
+
+    # A security can switch between EQ and BE/BZ or between SM and ST. Match its ISIN
+    # and use the most recent priced session, preferring its current series on ties.
+    keys = ["Symbol", "ISIN", "Series family"]
+    listings = rows.assign(**{"Series family": rows["Series"].replace(SERIES_FAMILY)})
+    cash = closes.assign(**{
+        "Series family": closes["Series"].replace(SERIES_FAMILY),
+        "Close": pd.to_numeric(closes["Close"], errors="coerce"),
+    }).dropna(subset=keys)
+    cash = cash.loc[cash["Close"].gt(0) & cash["Close"].lt(float("inf"))]
+    matched = listings.reset_index().merge(cash, on=keys, how="inner", suffixes=("", " traded"))
+    matched = matched.loc[matched["Date"].ge(matched["Listed on"])]
+    matched = matched.assign(current_series=matched["Series"].eq(matched["Series traded"]))
+    matched = matched.sort_values(["Date", "current_series"]).drop_duplicates("index", keep="last")
+    matched = matched.set_index("index").reindex(rows.index)
+    close = matched["Close"]
+    rows[CURRENT_PRICE] = quote_prices.reset_index(drop=True).combine_first(close)
+    close_dates = pd.to_datetime(matched["Date"]).dt.strftime("%d %b %Y close").where(close.notna())
+    rows[PRICE_AS_OF] = quote_times.reset_index(drop=True).combine_first(close_dates)
+    rows[IPO_GAIN] = ((rows[CURRENT_PRICE] / rows[IPO_PRICE] - 1) * 100).round(2)
+    return rows[["Symbol", IPO_PRICE, CURRENT_PRICE, IPO_GAIN, "Listed on", PRICE_AS_OF, "Segment", "Company"]]
 
 
 def upcoming_listings(feeds, listed_symbols, today):
