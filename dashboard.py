@@ -67,6 +67,7 @@ from listing_calendar import (
     recent_listings,
     upcoming_listings,
 )
+from market_home_layout import market_home_styles, sector_movers_chart, visible_sector_moves
 from market_overview import PAPER_TEST, TOP_LIMIT, scan_market_overview
 from market_overview_backtest import (
     BREAK_EVEN_COST_COLUMN,
@@ -113,6 +114,8 @@ STOCK_STRATEGY = "Stock Strategy"
 RSI_SWEEP = "RSI Crossover Sweep"
 WEEKLY_SWING = "Weekly Swing Backtest"
 MORNING_WATCHLIST = "Morning Watchlist"
+SECTOR_PERFORMANCE = "Sector Performance"
+LISTING_CALENDAR = "New and Upcoming Listings"
 STRATEGY_GUIDE = "Strategy Guide"
 STOCK_HISTORY_YEARS = 3
 PRICE_REFRESH_SECONDS = 300
@@ -560,10 +563,12 @@ def strategy_view(strategy, market, updated_at):
     )
 
 
-def go_to(view, symbol=None):
+def go_to(view, symbol=None, *, chart_tab=None):
     if symbol is not None:
         st.session_state["stock_lookup"] = symbol
         st.session_state["stock_input"] = symbol
+    if chart_tab is not None:
+        st.session_state["chart_pattern_tab"] = chart_tab
     st.session_state["active_strategy"] = view
 
 
@@ -583,7 +588,7 @@ def home_stock_news(symbol, company):
 
 
 def _refresh_all_strategies():
-    st.session_state["show_home_strategy_matches"] = True
+    st.session_state["home_strategy_results"] = True
     market_snapshot.clear("NIFTY500")
     home_stock_news.clear()
     sector_quote_snapshot.clear()
@@ -616,134 +621,190 @@ def home_trade_setups():
             st.caption("NSE quotes are unavailable. Prices use the latest completed close.")
 
     directory = stock_directory()
-    for box, candidate in zip(st.columns(len(candidates)), candidates):
-        with box, st.container(border=True):
-            action = ":green[Buy setup]" if candidate.side == "Buy" else ":red[Sell setup]"
-            st.markdown(f"#### {candidate.symbol} · {action}")
-            company = directory.get(candidate.symbol, "")
-            if company:
-                st.caption(company)
-            reading = latest_setup_price(candidate, overview.session, checked_at, quotes)
-            metrics = st.columns(3)
-            metrics[0].metric("Latest price", f"₹{reading.price:,.2f}")
-            metrics[1].metric("Signal families", candidate.families)
-            metrics[2].metric(
-                "Relative volume", f"{candidate.relative_volume:.2f}×" if candidate.relative_volume is not None else "—",
-            )
+    cards = [(candidate, latest_setup_price(candidate, overview.session, checked_at, quotes)) for candidate in candidates]
+    cards.sort(key=lambda item: item[1].status not in ("Inside buy range", "Inside sell range"))
+    news_slots = []
+    for box, (candidate, reading) in zip(st.columns(len(cards), gap="small"), cards):
+        symbol = candidate.symbol
+        company = directory.get(symbol, "")
+        with box, st.container(key=f"home_setup_card_{symbol}"):
+            with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center",
+                              key=f"home_setup_title_{symbol}"):
+                action = ":green[Buy setup]" if candidate.side == "Buy" else ":red[Sell setup]"
+                st.markdown(f"#### {symbol} · {action}")
+                strategy_badge(reading.status)
+
+            plan = candidate.plan
             source = (
                 f"NSE quote · {reading.timestamp:%d %b %H:%M:%S} IST"
                 if reading.is_quote else f"Completed close · {reading.timestamp:%d %b %Y}"
             )
-            st.caption(f"{source} · Signal close ₹{candidate.close:,.2f}")
-            st.caption(" · ".join(candidate.matches))
-            if candidate.plan is None:
-                st.caption("Planned entry and exit levels are unavailable for this price history.")
-            else:
-                plan = candidate.plan
-                st.markdown(f"**Planned {candidate.side.lower()} entry range** · ₹{plan.entry_low:,.2f}–₹{plan.entry_high:,.2f}")
-                stop, target = st.columns(2)
-                stop.metric("Stop loss", f"₹{plan.stop:,.2f}")
-                target.metric("Target", f"₹{plan.target:,.2f}")
-                st.caption(f"Reference {plan.reference} · ₹{plan.reference_price:,.2f}")
-                strategy_badge(reading.status)
-            st.button(
-                f"Open {candidate.symbol} chart", key=f"home_pick_chart_{candidate.symbol}", on_click=go_to,
-                args=(STOCK_STRATEGY, candidate.symbol),
-            )
-            st.markdown(f"##### Company news · last {NEWS_DAYS} days")
-            news = home_stock_news(candidate.symbol, company)
-            if news.unavailable:
-                st.caption("Feed unavailable · " + ", ".join(news.unavailable))
-            if not news.headlines and not news.filings:
-                st.caption("No recent matching headlines or filings from the available feeds.")
-                url = f"https://finance.yahoo.com/quote/{quote(candidate.symbol + '.NS', safe='')}/news/"
-                st.link_button("Check company news", url)
-            for article in (*news.headlines, *news.filings):
-                published = article.published.tz_convert("Asia/Kolkata")
-                st.link_button(article.title, article.url, width="stretch")
-                st.caption(f"{article.publisher} · {published:%d %b %H:%M} IST")
-                strategy_badge(article.cue)
-    st.caption(
-        "Plans use completed-session prices and daily ATR 14. The entry range extends 0.5 ATR from the reference, "
-        "the stop is 1 ATR on the opposite side, and the target is 2R from the far edge of the entry range. "
-        "R is the distance from that edge to the stop. Status compares the displayed price with the plan. "
-        "NSE quotes can be delayed."
-    )
+            with st.container(horizontal=True, key=f"home_setup_levels_{symbol}"):
+                st.metric("Latest price", f"₹{reading.price:,.2f}", width="content")
+                if plan is not None:
+                    st.metric("Entry range", f"₹{plan.entry_low:,.2f}–₹{plan.entry_high:,.2f}", width="content")
+
+            with st.container(horizontal=True, key=f"home_setup_details_{symbol}"):
+                if plan is not None:
+                    st.metric("Stop loss", f"₹{plan.stop:,.2f}", width="content")
+                    st.metric("Target", f"₹{plan.target:,.2f}", width="content")
+                st.metric("Signal families", candidate.families, width="content")
+                volume = f"{candidate.relative_volume:.2f}×" if candidate.relative_volume is not None else "—"
+                st.metric("Relative volume", volume, width="content")
+
+            if reading.is_quote:
+                st.caption(source)
+            news_summary = st.container()
+            with st.container(horizontal=True, gap="small", vertical_alignment="center"):
+                st.button(
+                    "Open chart", key=f"home_pick_chart_{symbol}", on_click=go_to,
+                    args=(STOCK_STRATEGY, symbol), help=f"Open the {symbol} chart in Stock Strategy.",
+                )
+                with st.popover("Details", key=f"home_details_{symbol}"):
+                    if company:
+                        st.markdown(f"**{company}**")
+                    st.caption(f"{source} · Signal close ₹{candidate.close:,.2f}")
+                    st.caption(" · ".join(candidate.matches))
+                    if plan is not None:
+                        st.caption(f"Reference {plan.reference} · ₹{plan.reference_price:,.2f}")
+                        st.caption(
+                            "Entry extends 0.5 daily ATR 14 from the reference. The stop sits 1 ATR on the opposite side. "
+                            "The target is 2R from the far edge of the entry range, where R is the distance from that edge to the stop."
+                        )
+                    else:
+                        st.caption("Planned entry and exit levels are unavailable for this price history.")
+                    news_details = st.container()
+            news_slots.append((news_summary, news_details, symbol, company))
+
+    for summary, details, symbol, company in news_slots:
+        home_setup_news_view(summary, details, symbol, company)
+
     return overview, as_of
 
 
-def home_view():
-    st.html("""
-        <style>
-        .st-key-market_desk_home h1 { font-size: 1.95rem; line-height: 1.2; }
-        .st-key-market_desk_home h2 { font-size: 1.40rem; line-height: 1.25; }
-        .st-key-market_desk_home h3 { font-size: 1.18rem; line-height: 1.25; }
-        .st-key-market_desk_home h4 { font-size: 1.05rem; line-height: 1.3; }
-        .st-key-market_desk_home h5 { font-size: 0.94rem; line-height: 1.35; }
-        .st-key-market_desk_home [data-testid="stMarkdown"] p { font-size: 0.92rem; line-height: 1.4; }
-        .st-key-market_desk_home [data-testid="stCaptionContainer"] p { font-size: 0.81rem; }
-        .st-key-market_desk_home [data-testid="stMetricValue"] { font-size: 1.25rem; line-height: 1.25; }
-        </style>
-    """)
-    with st.container(key="market_desk_home"):
-        heading, holding_link = st.columns([3, 2], vertical_alignment="center")
-        with heading:
-            st.title(APP_NAME)
-            st.caption(APP_SUBTITLE)
-        with holding_link:
-            st.button("Open Long-Term Holdings", on_click=go_to, args=(LONG_TERM_HOLDINGS,))
-        overview, as_of = home_trade_setups()
-        sectors = st.container(border=True)
-        stock, portfolio, sweep, guide = st.columns(4)
-        with stock, st.container(border=True):
-            st.subheader("Analyze one stock")
-            st.write("Check an NSE symbol for live setups, model stop and exit levels, and past trades.")
-            st.button("Open Stock Strategy", type="primary", on_click=go_to, args=(STOCK_STRATEGY,))
-        with portfolio, st.container(border=True):
-            st.subheader(PORTFOLIO)
-            st.write("Track holdings and log simulated swing trades.")
-            st.button("Open Portfolio", on_click=go_to, args=(PORTFOLIO,))
-        with sweep, st.container(border=True):
-            st.subheader(RSI_SWEEP)
-            st.write("Compare stop and target settings across the Nifty 500.")
-            st.button("Open RSI Crossover Sweep", on_click=go_to, args=(RSI_SWEEP,))
-        with guide, st.container(border=True):
-            st.subheader(STRATEGY_GUIDE)
-            st.write("Choose a scanner or backtest for the setup you want to study.")
-            st.button("Open Strategy Guide", on_click=go_to, args=(STRATEGY_GUIDE,))
+def home_setup_news_view(summary, details, symbol, company):
+    news = home_stock_news(symbol, company)
+    articles = sorted((*news.headlines, *news.filings), key=lambda item: item.published, reverse=True)
+    if articles:
+        article = articles[0]
+        published = article.published.tz_convert("Asia/Kolkata")
+        summary.caption(f"{article.publisher} · {published:%d %b} · {article.title}")
+    else:
+        summary.caption(f"No matching headlines or filings in the last {NEWS_DAYS} days.")
 
-        listings = st.container()
-        st.subheader("Scan the market")
-        all_strategies_view(overview, as_of)
-        top_setups_backtest_view()
-        st.button(f"Open {WEEKLY_SWING}", on_click=go_to, args=(WEEKLY_SWING,))
-        st.button(f"Open {CHART_PATTERNS}", on_click=go_to, args=(CHART_PATTERNS,))
-        with st.container(border=True):
-            st.markdown(f"#### {MORNING_WATCHLIST}")
-            st.caption("See up to five bullish and five bearish Nifty 500 setups from the last completed session.")
-            st.button("Open Morning Watchlist", on_click=go_to, args=(MORNING_WATCHLIST,))
-        with st.container(border=True):
-            st.markdown(f"#### {PAPER_TEST}")
-            st.caption("Find the latest Nifty 500 crossovers for the 5-session setup and see their paper entry and exit levels.")
-            st.button(f"Open {PAPER_TEST}", on_click=go_to, args=(PAPER_TEST,))
-        for i, strategy in enumerate(STRATEGY_DESCRIPTIONS):
-            if i % 2 == 0:
-                columns = st.columns(2)
-            with columns[i % 2], st.container(border=True):
-                st.markdown(f"#### {strategy}")
-                st.caption(STRATEGY_DESCRIPTIONS[strategy])
-                st.button(f"Open {strategy}", on_click=go_to, args=(strategy,))
-        with sectors:
+    with details:
+        st.markdown("**Company news**")
+        if news.unavailable:
+            st.caption("Feed unavailable · " + ", ".join(news.unavailable))
+        if not articles:
+            st.caption(f"No matching headlines or filings in the last {NEWS_DAYS} days.")
+        for article in articles:
+            published = article.published.tz_convert("Asia/Kolkata")
+            st.link_button(article.title, article.url, width="stretch")
+            st.caption(f"{article.publisher} · {published:%d %b %H:%M} IST")
+            strategy_badge(article.cue)
+
+
+def market_navigation_links(active_page, surface):
+    selected_page = active_page
+    if active_page == CHART_PATTERNS and st.session_state.get("chart_pattern_tab") == WEEKLY_PAPER_TEST:
+        selected_page = WEEKLY_PAPER_TEST
+    groups = (
+        ("Market", ":material/monitoring:", (HOME, MORNING_WATCHLIST, SECTOR_PERFORMANCE, LISTING_CALENDAR)),
+        ("Strategies", ":material/strategy:", (CHART_PATTERNS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS)),
+        ("Backtests & paper trades", ":material/science:", (WEEKLY_SWING, RSI_SWEEP, PAPER_TEST, WEEKLY_PAPER_TEST)),
+        ("Portfolio", ":material/account_balance_wallet:", (PORTFOLIO, LONG_TERM_HOLDINGS)),
+        ("Learn", ":material/menu_book:", (STRATEGY_GUIDE,)),
+    )
+    with st.container(key=f"market_desk_{surface}_links"):
+        for group, icon, pages in groups:
+            with st.expander(group, icon=icon, expanded=group in ("Market", "Strategies") or selected_page in pages):
+                for page in pages:
+                    is_selected = page == selected_page
+                    if st.button(
+                        page, key=f"market_nav_{surface}_{page}", type="primary" if is_selected else "secondary",
+                        disabled=is_selected, width="stretch",
+                    ):
+                        destination = CHART_PATTERNS if page == WEEKLY_PAPER_TEST else page
+                        chart_tab = WEEKLY_PAPER_TEST if page == WEEKLY_PAPER_TEST else None
+                        if page == CHART_PATTERNS and active_page == CHART_PATTERNS:
+                            chart_tab = "Scanner"
+                        go_to(destination, chart_tab=chart_tab)
+                        st.rerun()
+        refresh = st.session_state.get("auto_refresh_prices", False)
+        requested = st.toggle(
+            "Refresh prices every 5 minutes", value=refresh, key=f"market_{surface}_price_refresh_{refresh}",
+            help="Refreshes Home and supported market and paper-trade views while they are open.",
+        )
+        if requested != refresh:
+            st.session_state["auto_refresh_prices"] = requested
+            st.rerun()
+
+
+@st.dialog("Explore", position="left", width=320)
+def market_navigation_drawer(active_page):
+    market_navigation_links(active_page, "drawer")
+
+
+@st.fragment
+def market_menu_button(active_page):
+    if st.button("Menu", icon=":material/menu:", key="market_menu_open"):
+        market_navigation_drawer(active_page)
+
+
+def set_market_sidebar_hidden(hidden):
+    st.session_state["market_sidebar_hidden"] = hidden
+
+
+def market_sidebar(active_page):
+    with st.container(key="market_desk_sidebar"):
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+            st.markdown("**Explore**")
+            st.button(
+                "Hide sidebar", icon=":material/left_panel_close:", key="market_sidebar_hide",
+                on_click=set_market_sidebar_hidden, args=(True,),
+            )
+        market_navigation_links(active_page, "sidebar")
+
+
+def market_header(active_page):
+    with st.container(horizontal=True, vertical_alignment="center", key="market_desk_header"):
+        market_menu_button(active_page)
+        if st.session_state.get("market_sidebar_hidden", False):
+            st.button(
+                "Show sidebar", icon=":material/left_panel_open:", key="market_sidebar_show",
+                on_click=set_market_sidebar_hidden, args=(False,),
+            )
+        heading = "h1" if active_page == HOME else "span"
+        st.html(
+            f'<div class="market-brand"><{heading}>{APP_NAME}</{heading}>'
+            '<span class="market-brand-subtitle">NSE dashboard</span></div>'
+        )
+
+
+def home_view():
+    with st.container(key="market_desk_home"):
+        with st.container(horizontal=True, horizontal_alignment="right", key="home_actions"):
+            st.button("Scan all strategies", type="primary", on_click=_refresh_all_strategies)
+        overview, as_of = home_trade_setups()
+        with st.container(key="home_sector_panel"):
             sector_performance_view()
-        with listings:
-            listing_calendar_view()
+        strategies = st.expander("All strategy results", key="home_strategy_results", on_change="rerun")
+        if strategies.open:
+            with strategies:
+                all_strategies_view(overview, as_of)
+        top_setups_backtest_view()
+        listings = st.expander("Listings", key="home_listings", on_change="rerun")
+        if listings.open:
+            with listings:
+                listing_calendar_view()
         enable_live_price_timer()
 
 
 def all_strategies_view(result, as_of):
-    with st.container(border=True):
-        st.button("Scan All Strategies", type="primary", on_click=_refresh_all_strategies)
-        if result is None or not st.session_state.get("show_home_strategy_matches"):
+    with st.container():
+        if result is None:
+            st.info("No scanned results are available yet.")
             return
         if result.session is None:
             st.info("No completed price bars were available for the Nifty 500.")
@@ -1156,7 +1217,6 @@ def listing_calendar_view():
 
 @st.fragment(run_every=PRICE_REFRESH_SECONDS)
 def sector_performance_view():
-    st.markdown("#### Nifty 500 sector performance")
     as_of = pd.Timestamp.now(tz="Asia/Kolkata")
     cutoff = completed_daily_cutoff(as_of)
     try:
@@ -1183,94 +1243,35 @@ def sector_performance_view():
         basis = f"{session:%d %b %Y} intraday vs {previous:%d %b %Y} close · NSE quote time {quotes.timestamp:%H:%M:%S} IST"
     else:
         basis = f"{session:%d %b %Y} close vs {previous:%d %b %Y} close"
-    st.caption(
-        f"{basis} · {summary['Stocks'].sum()}/{total} stocks compared · Equal weight per stock. "
-        "Refreshes every 5 minutes while Home is open. Prices may be delayed."
+    rising = summary["Direction"].eq("Green").sum()
+    falling = summary["Direction"].eq("Red").sum()
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.subheader("Nifty 500 sector movers")
+        with st.container(horizontal=True, width="content"):
+            st.badge(f"{rising} up", color="green")
+            st.badge(f"{falling} down", color="red")
+    st.caption(f"{basis} · {summary['Stocks'].sum()}/{total} stocks · Equal weight · Updates every 5 minutes while this view is open")
+
+    show_all = st.toggle("Show all sectors", key="home_show_all_sectors")
+    visible = visible_sector_moves(summary, show_all=show_all)
+    plot_key = "home_sector_movers"
+    st.plotly_chart(
+        sector_movers_chart(summary, visible), key=plot_key, width="stretch",
+        config={"displayModeBar": False}, selection_mode="points",
+        on_select=lambda: _select_sector_bar(plot_key),
     )
-    sector = sector_tiles(summary, sectors)
+    sector = st.selectbox(
+        "Inspect sector", sorted(summary["Sector"]), index=None,
+        placeholder="Choose a sector or select a bar", key="home_sector",
+    )
     if sector is not None:
         sector_stocks_view(stocks.loc[stocks["Sector"].eq(sector)], sector, session)
 
 
-def toggle_home_sector(sector):
-    current = st.session_state.get("home_sector")
-    st.session_state["home_sector"] = None if current == sector else sector
-
-
-def sector_tiles(summary, sectors):
-    st.html("""
-        <style>
-        .st-key-sector_tiles {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, 84px);
-            gap: 0.375rem;
-            justify-content: start;
-        }
-        .st-key-sector_tiles [class*="st-key-sector_tile_green_"] {
-            --sector-bg: #dcfce7; --sector-ink: #166534; --sector-border: #86c49c;
-        }
-        .st-key-sector_tiles [class*="st-key-sector_tile_red_"] {
-            --sector-bg: #fee2e2; --sector-ink: #991b1b; --sector-border: #e6a0a0;
-        }
-        .st-key-sector_tiles [class*="st-key-sector_tile_flat_"] {
-            --sector-bg: #f3f4f6; --sector-ink: #374151; --sector-border: #c2c8d0;
-        }
-        .st-key-sector_tiles [data-testid="stButton"] button {
-            width: 100%;
-            aspect-ratio: 1 / 1;
-            min-width: 0;
-            padding: 0.25rem;
-            border: 1px solid var(--sector-border);
-            border-radius: 0.4rem;
-            background: var(--sector-bg);
-            color: var(--sector-ink);
-        }
-        .st-key-sector_tiles [data-testid="stButton"] button:hover,
-        .st-key-sector_tiles [data-testid="stBaseButton-primary"] {
-            border-color: var(--sector-ink);
-            box-shadow: inset 0 0 0 1px var(--sector-ink);
-        }
-        .st-key-sector_tiles button:focus-visible {
-            outline: 2px solid var(--sector-ink);
-            outline-offset: 2px;
-        }
-        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] {
-            display: grid;
-            width: 100%;
-            min-width: 0;
-        }
-        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] p {
-            margin: 0;
-            color: inherit;
-            font-size: 0.69rem;
-            line-height: 1.12;
-            overflow-wrap: anywhere;
-        }
-        .st-key-sector_tiles button [data-testid="stMarkdownContainer"] p + p {
-            margin: 0.25rem 0.2rem 0;
-            padding-top: 0.25rem;
-            border-top: 1px solid var(--sector-border);
-            font-size: 0.78rem;
-            font-weight: 700;
-        }
-        </style>
-    """)
-    names = sorted(set(sectors.values()) | set(summary["Sector"]))
-    tiles = summary.set_index("Sector").reindex(names).sort_values(
-        "Average move (%)", ascending=False, kind="stable", na_position="last",
-    )
-    selected = st.session_state.get("home_sector")
-    arrows = {"Green": "↑", "Red": "↓", "Flat": "→"}
-    with st.container(key="sector_tiles"):
-        for sector, direction, change in tiles[["Direction", "Average move (%)"]].itertuples(name=None):
-            tone = direction.lower() if pd.notna(change) else "flat"
-            move = f"{arrows[direction]} {change:+.2f}%" if pd.notna(change) else "—"
-            st.button(
-                f"**{sector}**\n\n{move}", key=f"sector_tile_{tone}_{sector}",
-                type="primary" if selected == sector else "secondary", width="stretch",
-                on_click=toggle_home_sector, args=(sector,),
-            )
-    return selected if selected in names else None
+def _select_sector_bar(plot_key):
+    points = st.session_state[plot_key].selection.points
+    if points and points[-1].get("customdata"):
+        st.session_state["home_sector"] = points[-1]["customdata"][0]
 
 
 def sector_stocks_view(stocks, sector, session):
@@ -2271,45 +2272,22 @@ def main():
         page_title=APP_NAME, layout="wide", initial_sidebar_state="collapsed", run_every=None,
     )
     handle_zerodha_callback(PORTFOLIO)
-    # Keep Streamlit's keyboard-accessible sidebar controls and give them a menu icon.
-    st.html("""
-        <style>
-        [data-testid="stSidebarCollapseButton"] {
-            visibility: visible !important;
-        }
-        button[aria-controls="stSidebar"][aria-expanded] {
-            min-width: 2.5rem;
-            min-height: 2.5rem;
-        }
-        button[aria-controls="stSidebar"][aria-expanded] > * {
-            display: none;
-        }
-        button[aria-controls="stSidebar"][aria-expanded]::before {
-            content: "";
-            display: block;
-            width: 1.125rem;
-            height: 2px;
-            border-radius: 1px;
-            background: currentColor;
-            box-shadow: 0 -5px currentColor, 0 5px currentColor;
-        }
-        </style>
-    """)
-    with st.sidebar:
-        st.subheader("Explore")
-        strategy = st.radio(
-            "Page or strategy", [HOME, PORTFOLIO, LONG_TERM_HOLDINGS, MORNING_WATCHLIST, STOCK_STRATEGY,
-             RSI_SWEEP, WEEKLY_SWING, CHART_PATTERNS, PAPER_TEST, STRATEGY_GUIDE, *STRATEGY_DESCRIPTIONS],
-            key="active_strategy", label_visibility="collapsed",
-        )
-        st.toggle(
-            "Refresh prices every 5 minutes", key="auto_refresh_prices",
-            help="Refreshes Home setups, the Morning Watchlist, Weekly Paper-Test Watchlist, active scanner, or Stock Strategy Signals "
-                 "while this dashboard is open.",
-        )
-
+    market_home_styles()
+    strategy = st.session_state.get("active_strategy", HOME)
+    market_header(strategy)
+    if not st.session_state.get("market_sidebar_hidden", False):
+        market_sidebar(strategy)
     if strategy == HOME:
         home_view()
+        return
+    if strategy == SECTOR_PERFORMANCE:
+        with st.container(key="market_desk_home"):
+            with st.container(key="home_sector_panel"):
+                sector_performance_view()
+        return
+    if strategy == LISTING_CALENDAR:
+        st.title(LISTING_CALENDAR)
+        listing_calendar_view()
         return
     if strategy == PORTFOLIO:
         portfolio_view(long_term_stock_chart, broker_chart_view=zerodha_holding_chart)
