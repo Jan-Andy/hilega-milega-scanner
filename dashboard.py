@@ -73,6 +73,7 @@ from listing_calendar import (
     recent_listings,
     upcoming_listings,
 )
+from intraday_breakout import INTRADAY_BREAKOUT, intraday_breakout_view
 from market_home_layout import market_home_styles, sector_movers_chart, visible_sector_moves
 from market_overview import PAPER_TEST, TOP_LIMIT, scan_market_overview
 from market_overview_backtest import (
@@ -269,12 +270,15 @@ def enable_live_price_timer():
         st.set_page_config(run_every=minutes * 60)
 
 
-def latest_signal_quotes():
+def latest_signal_quotes(*, force=False):
     checked = pd.Timestamp.now(tz="Asia/Kolkata")
     quotes = None
     if checked >= checked.normalize() + pd.Timedelta(hours=9, minutes=15):
         try:
-            quotes = sector_quote_snapshot(checked.floor("5min"))
+            window = checked.floor("5min")
+            if force:
+                sector_quote_snapshot.clear(window)
+            quotes = sector_quote_snapshot(window)
         except (requests.RequestException, OSError, ValueError, KeyError):
             st.caption("NSE quotes are unavailable. Showing available completed prices.")
     # A quote fetched just after the request started can be newer than the initial clock reading.
@@ -764,7 +768,7 @@ def market_navigation_links(active_page, surface):
         selected_page = WEEKLY_PAPER_TEST
     groups = (
         ("Market", ":material/monitoring:", (HOME, MORNING_WATCHLIST, SECTOR_PERFORMANCE, LISTING_CALENDAR)),
-        ("Strategies", ":material/strategy:", (CHART_PATTERNS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS)),
+        ("Strategies", ":material/strategy:", (INTRADAY_BREAKOUT, CHART_PATTERNS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS)),
         ("Backtests & paper trades", ":material/science:", (WEEKLY_SWING, RSI_SWEEP, PAPER_TEST, WEEKLY_PAPER_TEST)),
         ("Portfolio", ":material/account_balance_wallet:", (PORTFOLIO, LONG_TERM_HOLDINGS)),
         ("Learn", ":material/menu_book:", (STRATEGY_GUIDE,)),
@@ -2417,6 +2421,10 @@ def main():
         return
     if strategy == STOCK_STRATEGY:
         stock_strategy_view()
+        return
+    if strategy == INTRADAY_BREAKOUT:
+        enable_live_price_timer()
+        intraday_breakout_view(stock_picker, latest_signal_quotes, price_refresh_minutes())
         return
 
     if strategy == RSI_SWEEP:

@@ -4,6 +4,7 @@
 
 ## Table of contents
 
+- [Watch an intraday breakout](#watch-an-intraday-breakout)
 - [Scan all strategies](#scan-all-strategies)
 - [Weekly Swing Backtest](#weekly-swing-backtest)
 - [Choose a strategy](#choose-a-strategy)
@@ -16,6 +17,23 @@
 - [Backtest assumptions](#backtest-assumptions)
 - [Run the command-line scanner](#run-the-command-line-scanner)
 - [Scanner settings](#scanner-settings)
+
+## Watch an intraday breakout
+
+Open **Strategies → Intraday Breakout Watch**, select an NSE symbol, and enter
+the level to watch. For example, with HINDCOPPER at a level of ₹382.90, the
+proximity alert appears in the 1% band immediately below that level.
+
+The watch evaluates 5-minute and 15-minute candles separately. A confirmation
+requires a completed close strictly above the level and volume greater than
+the average of the previous 20 completed candles of the same length. A gap in
+the 5-minute feed can leave a 15-minute candle unconfirmed. The table records
+the first confirmation for each timeframe in the current session. Use **Price
+refresh** in the menu for 5- or 15-minute automatic checks while the page is open.
+
+The watch uses timestamped NSE quotes where available for the proximity alert.
+Yahoo Finance supplies the intraday candles. When an NSE quote is missing,
+the alert uses the latest completed 5-minute close for that session.
 
 ## Scan all strategies
 
