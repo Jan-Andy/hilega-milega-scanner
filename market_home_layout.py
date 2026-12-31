@@ -155,9 +155,9 @@ def market_home_styles():
         }
         :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) { gap: 0.25rem; }
         :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) details { border: 0; }
-        :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) summary {
-            color: #172840;
-            font-weight: 650;
+        :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) summary { color: #172840; }
+        :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) summary p {
+            font-weight: 700;
         }
         :is(.st-key-market_desk_drawer_links, .st-key-market_desk_sidebar_links) summary::after {
             content: "";
@@ -203,6 +203,12 @@ def market_home_styles():
             display: none;
         }
         @media (min-width: 1024px) {
+            [data-testid="stLayoutWrapper"]:has(> .st-key-market_desk_header) {
+                inset-inline: 1.5rem;
+            }
+            .st-key-market_desk_header {
+                border-radius: 0 0 0.5rem 0.5rem;
+            }
             .st-key-market_desk_header > [data-testid="stLayoutWrapper"]:has(.st-key-market_menu_open) {
                 display: none;
             }
@@ -222,6 +228,16 @@ def market_home_styles():
                 z-index: 1;
             }
             .st-key-market_desk_sidebar { padding: 0.85rem; gap: 0.7rem; }
+            .st-key-market_desk_sidebar_links :is(summary, button) [data-testid="stMarkdownContainer"] p {
+                font-size: 0.975rem;
+                line-height: 1.4;
+            }
+            .st-key-market_desk_sidebar_links summary { color: #183A64; }
+            .st-key-market_desk_sidebar_links button:not(:disabled) { color: #174B87; }
+            .st-key-market_desk_sidebar_links button[kind="primary"]:disabled {
+                color: #124A9E;
+                background: #D9E8FF;
+            }
             .st-key-market_desk_sidebar .st-key-market_sidebar_hide button {
                 min-height: 2rem;
                 padding: 0.25rem 0.45rem;
