@@ -11,11 +11,13 @@ import time
 import pandas as pd
 import requests
 
-from intraday_breakout import NSE_TIMEZONE, SESSION_CLOSE, SESSION_OPEN
+from intraday_breakout import NSE_TIMEZONE
 from stock_strategy import parse_nse_symbol
 from swing_alerts import DEFAULT_WATCHLIST, LIVE_RULE, fetch_swing_history, prepare_swing_candles, swing_events
 
 POLL_SECONDS = 300
+ALERT_START = pd.Timedelta(hours=9, minutes=30)
+ALERT_END = pd.Timedelta(hours=15)
 FRESH_FOR = pd.Timedelta(minutes=20)
 DEFAULT_STATE = Path.home() / ".market-desk" / "swing-alerts.sqlite3"
 
@@ -72,22 +74,34 @@ def format_alert(event):
     )
 
 
+def alert_window_open(checked):
+    local = checked.tz_convert(NSE_TIMEZONE)
+    offset = local.floor("min") - local.normalize()
+    return local.weekday() < 5 and ALERT_START <= offset <= ALERT_END
+
+
 def poll_watchlist(symbols, send=None, db_path=DEFAULT_STATE):
     checked = pd.Timestamp.now(tz=NSE_TIMEZONE)
-    offset = checked - checked.normalize()
-    if checked.weekday() >= 5 or not SESSION_OPEN <= offset <= SESSION_CLOSE + FRESH_FOR:
-        print(f"{checked:%d %b %Y %H:%M} IST · Outside regular weekday monitoring hours.", flush=True)
+    if not alert_window_open(checked):
+        print(f"{checked:%d %b %Y %H:%M} IST · Outside the weekday 09:30–15:00 alert window.", flush=True)
         return 0
-    failed = 0
+    failed = attempted = 0
     for symbol in symbols:
+        if not alert_window_open(pd.Timestamp.now(tz=NSE_TIMEZONE)):
+            break
+        attempted += 1
         try:
             raw = fetch_swing_history(symbol)
             checked = pd.Timestamp.now(tz=NSE_TIMEZONE)
+            if not alert_window_open(checked):
+                break
             candles = prepare_swing_candles(raw, checked)
             today = candles.loc[candles["Session"].eq(checked.normalize())]
             for event in swing_events(symbol, today, LIVE_RULE):
                 if not pd.Timedelta(0) <= checked - event.time <= FRESH_FOR:
                     continue
+                if not alert_window_open(pd.Timestamp.now(tz=NSE_TIMEZONE)):
+                    break
                 if send is None:
                     print(format_alert(event), flush=True)
                 elif send_once(db_path, event, send):
@@ -96,7 +110,7 @@ def poll_watchlist(symbols, send=None, db_path=DEFAULT_STATE):
             failed += 1
             # Provider and transport error messages are omitted from scheduled logs.
             print(f"{symbol} · {type(error).__name__} during alert check. Will retry next poll.", file=sys.stderr, flush=True)
-    print(f"{checked:%d %b %Y %H:%M:%S} IST · Checked {len(symbols)} symbols, {failed} failed.", flush=True)
+    print(f"{checked:%d %b %Y %H:%M:%S} IST · Checked {attempted}/{len(symbols)} symbols, {failed} failed.", flush=True)
     return failed
 
 

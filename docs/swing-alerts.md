@@ -29,8 +29,10 @@ in IST.
 
 Yahoo Finance supplies intraday bars and can publish them late. During
 the session the runner waits for rollover to the next candle. It checks
-every five minutes and skips events more than 20 minutes old. These
-alerts are for review and paper testing.
+every five minutes from **09:30 through 15:00 IST, Monday to Friday**.
+The runner skips Saturday, Sunday, and events more than 20 minutes old.
+A 15:00 candle can generate an alert only if the feed publishes it during
+the final check. These alerts are for review and paper testing.
 
 ## Backtest
 
@@ -85,8 +87,8 @@ directory, use:
 ```
 
 The first command is a one-shot dry run. The second sends one test
-notification. The third runs continuously and checks regular weekday
-market hours. Telegram delivery is enabled by `--send`. Confirm on your
+notification. The third runs continuously and checks the weekday
+09:30–15:00 IST window. Telegram delivery is enabled by `--send`. Confirm on your
 phone that test notifications are visible. Use your host's service
 manager to keep the process running after logout or restart, with the
 private environment file and the repository as the working directory.
