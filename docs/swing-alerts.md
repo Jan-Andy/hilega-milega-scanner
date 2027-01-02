@@ -1,9 +1,14 @@
 # 15-minute swing alerts
 
 Open **Strategies → 15-Minute Swing Alerts**. The starter watchlist is
-HINDCOPPER, RELIANCE, and INFY. The preview and backtest accept up to 10 NSE
-symbols. Set the delivery watchlist separately on the host running the alert
-process.
+HINDCOPPER, RELIANCE, and INFY. In **Preview and backtest symbols**, search
+by company name or NSE ticker and select up to 10 stocks. When a saved
+Zerodha snapshot is available, eligible holdings appear first. The initial
+selection uses up to ten holdings ranked by purchase cost. For a BSE
+holding, Market Desk compares its security identifier (ISIN) to the NSE
+equities list. On a shared deployment, connect to the matching Kite
+account first. **Use Zerodha holdings** restores the portfolio selection.
+Set the Telegram delivery watchlist separately on the runner host.
 
 ## Alert rules
 

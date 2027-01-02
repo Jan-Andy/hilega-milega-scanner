@@ -6,7 +6,8 @@ from intraday_breakout import NSE_TIMEZONE
 from strategy_display import strategy_badge, strategy_dataframe
 from swing_alert_runner import configured_watchlist
 from swing_alerts import (
-    DEFAULT_WATCHLIST, LIVE_RULE, fetch_swing_history, prepare_swing_candles,
+    DEFAULT_WATCHLIST, LIVE_RULE, MIN_RELATIVE_VOLUME, VOLUME_LOOKBACK,
+    fetch_swing_history, prepare_swing_candles,
     swing_backtest, swing_events, validation_sessions,
 )
 
@@ -46,30 +47,67 @@ def _latest_alerts(histories):
                     st.caption(f"{side} · Prior-session level unavailable")
 
 
-def swing_alerts_view():
+def swing_alerts_view(stock_names, portfolio_symbols=()):
     st.title(SWING_ALERTS)
     st.caption(
         "Watch near the prior high or low. Confirm after a volume-qualified 0.25 ATR break "
         "and a retest that holds. Failed alerts flag a return inside the range."
     )
+    with st.expander("What are ATR and RVOL?"):
+        st.markdown(f"""
+**ATR (Average True Range)** measures recent price movement in rupees,
+including gaps. ATR(14) here uses 14 completed 15-minute candles.
+
+**RVOL (Relative Volume)** compares a candle's volume with the average for
+the same 15-minute time slot over the previous {VOLUME_LOOKBACK} sessions.
+**2.23×** means the candle traded 2.23 times its usual volume for that time.
+A breakout must meet **{MIN_RELATIVE_VOLUME:g}× RVOL** before it can qualify
+for a retest and confirmation.
+
+**HINDCOPPER · 1 Jan 2027, 09:30 IST.** The candle closed at **₹369.50**,
+just **₹1.30 above** the prior low of **₹368.20**. ATR was **₹3.53**, so
+the bearish Watch band extended about **₹1.77** above that low (0.5 × ATR).
+The close was inside that band, which triggered **Watch**. RVOL was
+**2.23×**. Confirmation still required a close below the buffered level
+and a retest that held.
+""")
     configured = _watchlist()
     st.caption("Runner watchlist on this host · " + ", ".join(configured))
     st.caption("Telegram delivery runs on a separate host process. This page previews signals and runs backtests.")
+    settings = st.session_state.get("swing_alert_settings")
+    portfolio_defaults = portfolio_symbols[:10]
+    defaults = settings[0] if settings else portfolio_defaults or configured
+    other_stocks = stock_names.keys() | set(configured) | set(defaults)
+    options = [*portfolio_symbols, *sorted(other_stocks - set(portfolio_symbols))]
+    if portfolio_symbols:
+        st.caption(
+            f"Zerodha portfolio · {len(portfolio_symbols)} NSE-matched holdings. "
+            "Defaults use up to ten holdings by saved purchase cost."
+        )
+        st.button(
+            "Use Zerodha holdings", on_click=st.session_state.__setitem__,
+            args=("swing_alert_symbols", list(portfolio_defaults)),
+        )
     with st.form("swing_alert_form"):
-        extra = st.text_input("Preview and backtest symbols", ", ".join(configured), help="1 to 10 NSE symbols.")
+        selected = st.multiselect(
+            "Preview and backtest symbols", options,
+            default=defaults if "swing_alert_symbols" not in st.session_state else None,
+            key="swing_alert_symbols", max_selections=10,
+            format_func=lambda symbol: f"{stock_names[symbol]} ({symbol})" if symbol in stock_names else symbol,
+            placeholder="Type a company name or NSE symbol",
+            help="Select up to 10 stocks. Zerodha holdings appear first when available. These choices apply to the preview and backtest.",
+        )
         first, second, third = st.columns(3)
         budget = first.number_input("Budget per trade (₹)", min_value=1000, value=33000, step=1000)
         costs = second.number_input("Cost per side (bps)", min_value=0, max_value=150, value=15, step=1)
         length = third.selectbox("Validation sessions", (5, 10, 15, 20), index=2)
         submitted = st.form_submit_button("Run watchlist and backtest", type="primary")
     if submitted:
-        try:
-            symbols = configured_watchlist(extra)
-        except ValueError as error:
-            st.warning(str(error))
+        if not selected:
+            st.warning("Select at least one NSE stock.")
             return
-        st.session_state["swing_alert_settings"] = (symbols, budget, costs, length)
-    settings = st.session_state.get("swing_alert_settings")
+        settings = (tuple(selected), budget, costs, length)
+        st.session_state["swing_alert_settings"] = settings
     if settings is None:
         return
     symbols, budget, costs, length = settings

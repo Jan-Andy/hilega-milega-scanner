@@ -2,9 +2,10 @@
 from datetime import datetime
 from math import isfinite
 import secrets
+import sqlite3
 from threading import Lock
 from time import monotonic
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -13,8 +14,10 @@ from kiteconnect import KiteConnect
 from kiteconnect.exceptions import KiteException, TokenException
 from requests import RequestException
 
+from hm_scanner import NSE_EQUITY_CSV, read_listings_csv
 from holdings_valuation import MARKET_TZ, load_holding_quotes, value_holdings
 from integration_settings import zerodha_settings
+from portfolio import PORTFOLIO_PATH, PortfolioStore
 from research_brief import ai_portfolio_review_view
 from strategy_display import signed_summary, strategy_dataframe
 
@@ -123,6 +126,53 @@ def _read_holdings(kite):
                 raise ValueError("Unexpected Kite holding figure")
         rows.append(row)
     return sorted(rows, key=lambda row: (row["tradingsymbol"], row["exchange"]))
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _nse_symbols_by_isin():
+    try:
+        equities = read_listings_csv(NSE_EQUITY_CSV)[["ISIN NUMBER", "SYMBOL"]].dropna()
+    except (RequestException, OSError, ValueError, KeyError):
+        return {}
+    equities = equities.apply(lambda column: column.str.strip().str.upper())
+    unique = equities.drop_duplicates().drop_duplicates("ISIN NUMBER", keep=False)
+    return unique.set_index("ISIN NUMBER")["SYMBOL"].to_dict()
+
+
+def saved_zerodha_watchlist(nse_symbols):
+    """Return eligible saved holdings, ordered by total purchase cost."""
+    try:
+        settings = zerodha_settings()
+        if settings is None or not PORTFOLIO_PATH.is_file():
+            return ()
+        session = st.session_state.get(_SESSION_KEY)
+        signed_in = session is not None and session[:2] == (settings.client_id, settings.api_key)
+        loopback = ("localhost", "127.0.0.1", "::1")
+        local_only = (
+            st.get_option("server.address") in loopback
+            and urlsplit(st.context.url or "").hostname in loopback
+        )
+        if not (signed_in or local_only):
+            return ()
+        snapshot = PortfolioStore().zerodha_snapshot(settings.client_id)
+    except (OSError, ValueError, sqlite3.Error):
+        return ()
+    if snapshot is None:
+        return ()
+
+    _, holdings = snapshot
+    by_isin = {}
+    if any(row["exchange"] != "NSE" or row["tradingsymbol"] not in nse_symbols for row in holdings):
+        by_isin = _nse_symbols_by_isin()
+    costs = {}
+    for row in holdings:
+        symbol = row["tradingsymbol"]
+        if row["exchange"] != "NSE" or symbol not in nse_symbols:
+            symbol = by_isin.get(row["isin"])
+        units = row["quantity"] + row.get("t1_quantity", 0)
+        if symbol and units > 0:
+            costs[symbol] = costs.get(symbol, 0) + units * row["average_price"]
+    return tuple(sorted(costs, key=lambda symbol: (-costs[symbol], symbol)))
 
 
 def zerodha_holdings_view(store, chart_view):

@@ -98,7 +98,7 @@ from strategy_display import (
     strategy_badge, strategy_dataframe, with_signal_times,
 )
 from swing_alert_view import SWING_ALERTS, swing_alerts_view
-from zerodha_view import handle_zerodha_callback
+from zerodha_view import handle_zerodha_callback, saved_zerodha_watchlist
 from stock_strategy import (
     RSI_PERIOD,
     SIGNAL_EXIT,
@@ -2425,7 +2425,8 @@ def main():
         return
     if strategy == SWING_ALERTS:
         enable_live_price_timer()
-        swing_alerts_view()
+        names = stock_directory()
+        swing_alerts_view(names, saved_zerodha_watchlist(names))
         return
     if strategy == INTRADAY_BREAKOUT:
         enable_live_price_timer()
