@@ -4,6 +4,7 @@
 
 ## Table of contents
 
+- [15-minute swing alerts and Telegram](swing-alerts.md)
 - [Watch an intraday breakout](#watch-an-intraday-breakout)
 - [Scan all strategies](#scan-all-strategies)
 - [Weekly Swing Backtest](#weekly-swing-backtest)

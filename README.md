@@ -41,6 +41,7 @@ Open [Market Desk](http://127.0.0.1:8501) on the machine running the app. Press 
 - [Zerodha holdings](docs/zerodha.md) covers Kite setup, holdings import, prices, and saved snapshots.
 - [AI setup and reviews](docs/ai.md) covers OpenAI key setup on macOS and Windows, Stock Briefs, and Portfolio Review.
 - [Strategies and paper trading](docs/strategies.md) covers scanner rules, what to use when, backtest assumptions, and worked examples.
+- [15-minute swing alerts and Telegram](docs/swing-alerts.md) covers the watchlist, validation and remote runner.
 - [Dashboard UI guide](docs/ui.md) covers navigation, Home panels, charts, screenshots, and the project structure.
 
 ## Disclaimer

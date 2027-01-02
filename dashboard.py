@@ -97,6 +97,7 @@ from strategy_display import (
     QUOTE_PRICE, QUOTE_TIME, SIGNAL_CLOSE_TIME, nse_quote_fields, signal_close_label, signed_summary,
     strategy_badge, strategy_dataframe, with_signal_times,
 )
+from swing_alert_view import SWING_ALERTS, swing_alerts_view
 from zerodha_view import handle_zerodha_callback
 from stock_strategy import (
     RSI_PERIOD,
@@ -768,7 +769,7 @@ def market_navigation_links(active_page, surface):
         selected_page = WEEKLY_PAPER_TEST
     groups = (
         ("Market", ":material/monitoring:", (HOME, MORNING_WATCHLIST, SECTOR_PERFORMANCE, LISTING_CALENDAR)),
-        ("Strategies", ":material/strategy:", (INTRADAY_BREAKOUT, CHART_PATTERNS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS)),
+        ("Strategies", ":material/strategy:", (SWING_ALERTS, INTRADAY_BREAKOUT, CHART_PATTERNS, STOCK_STRATEGY, *STRATEGY_DESCRIPTIONS)),
         ("Backtests & paper trades", ":material/science:", (WEEKLY_SWING, RSI_SWEEP, PAPER_TEST, WEEKLY_PAPER_TEST)),
         ("Portfolio", ":material/account_balance_wallet:", (PORTFOLIO, LONG_TERM_HOLDINGS)),
         ("Learn", ":material/menu_book:", (STRATEGY_GUIDE,)),
@@ -2421,6 +2422,10 @@ def main():
         return
     if strategy == STOCK_STRATEGY:
         stock_strategy_view()
+        return
+    if strategy == SWING_ALERTS:
+        enable_live_price_timer()
+        swing_alerts_view()
         return
     if strategy == INTRADAY_BREAKOUT:
         enable_live_price_timer()

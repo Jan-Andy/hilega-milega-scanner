@@ -23,11 +23,11 @@ _STATUS_COLORS = {
         "red": (
             "Sell", "Sell setup", "Sell / Exit", "Top 10 Sell", "Bearish", "Bearish watch", "Down",
             "Stop loss", "Stop loss hit", "Stop loss reached", "Invalidation reached",
-            "Avoid", "Negative cue", "Missing",
+            "Avoid", "Negative cue", "Missing", "Failed",
         ),
         "blue": ("Inside sell range", "Hold", "Open", "Still open"),
         "orange": (
-            "Wait", "Past buy range", "Past sell range", "Unconfirmed", "Stale", "Mixed cue",
+            "Wait", "Watch", "Past buy range", "Past sell range", "Unconfirmed", "Stale", "Mixed cue",
             "Signal close estimate", "Awaiting next session", "Awaiting entry-day close",
             "Next-session open missing", "Missing exit data", "Earlier trade still open at entry",
             "No valid stop", "Budget below one share",
